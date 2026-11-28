@@ -212,6 +212,33 @@ button:not(:disabled):hover {
   opacity: 0.5;
 }
 
+.size-scale-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: min(100%, 280px);
+  max-width: 360px;
+}
+
+.size-scale-label {
+  font-size: 0.78rem;
+  color: var(--text-dim);
+  font-family: var(--mono);
+}
+
+.size-scale-slider {
+  width: 100%;
+}
+
+.size-scale-ticks {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.7rem;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  padding: 0 2px;
+}
+
 .replay-fields {
   display: flex;
   flex-wrap: wrap;

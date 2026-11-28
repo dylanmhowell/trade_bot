@@ -17,9 +17,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from zoneinfo import ZoneInfo
 
-from backtest_va import from_100ns, rth_profile_for_session
+from backtest_va import from_100ns
 from config import settings
+from instruments import champion_params, lots_for_dollar_scale, price_window
 from live_log import LiveDiagLog
+from sweep import rth_profile_for_session as sweep_rth_profile
 from topstep_live import (
     DevelopingValueArea,
     TopstepMarketHub,
@@ -46,21 +48,30 @@ TOPSTEP_ENABLE_ORDERS = settings.topstep_enable_orders
 
 EASTERN = ZoneInfo("America/New_York")
 
-# Champion: ATR5×0.75 TP1 + BE@TP1 + opp VA +25pt + no Friday
-STOP_TICKS = settings.stop_ticks          # 60 points
+# Champion geometry — mutated by apply_instrument_profile() / size scale
+INSTRUMENT = "mnq"
+ENABLED_INSTRUMENTS: set[str] = {"mnq"}
+SIZE_SCALE = 2  # slider 1–4; dollars depend on instrument ladder
+BASE_LOTS = 2
+BASE_RISK_DOLLARS = 120.0
+STOP_RISK_DOLLARS = 240.0
+TARGET_RISK_DOLLARS = 240.0
+RISK_STEPS_DOLLARS: list[float] = [120.0, 240.0, 480.0, 720.0]
+STOP_TICKS = 240
 LOTS = settings.lots
-TP1_TICKS = settings.tp1_ticks            # fallback when ATR off
-MOVE_BE = bool(settings.move_be)
-OPP_PULL_TICKS = int(settings.opp_pull_ticks)  # -100 = +25pt beyond opp VA
-NO_FRIDAY = bool(settings.no_friday)
-ATR_MULT = float(settings.atr_mult)
-ATR_LOOKBACK_DAYS = int(settings.atr_lookback_days)
-TP1_MIN_TICKS = int(settings.tp1_min_ticks)  # 15 points
-TP1_MAX_TICKS = int(settings.tp1_max_ticks)  # 100 points
+TP1_LOTS = 1
+TP1_TICKS = 160
+MOVE_BE = True
+OPP_PULL_TICKS = -100
+NO_FRIDAY = True
+ATR_MULT = 0.75
+ATR_LOOKBACK_DAYS = 5
+TP1_MIN_TICKS = 60
+TP1_MAX_TICKS = 400
 USE_POC_RUNG = False
 USE_OPP_RUNG = True
-RUNNER_TICKS = 0          # Runner goes to opposite VA edge
-MIN_POC_DIST = 120        # 30 points
+RUNNER_TICKS = 0
+MIN_POC_DIST = 120
 ENTRY_HOUR, ENTRY_MINUTE = 10, 15
 ENTRY_END = clock(15, 0)
 RTH_START = clock(9, 30)
@@ -71,6 +82,7 @@ COMMISSION_CENTS = 50
 STOP_SLIP_TICKS = 1
 
 SESSIONS_DIR = Path("output/sessions")
+DATASETS_DIR = Path("output/datasets")
 ATR_HISTORY_PATH = Path("output/live/atr_daily.json")
 ATR_MANUAL_PATH = Path("output/live/atr_manual.json")
 ATR_SEED_DIR = Path("output/diag_regime")
@@ -78,6 +90,117 @@ REPLAY_SPEEDS = {"10": 10.0, "50": 50.0, "max": None}
 BROKER_SYNC_INTERVAL_SEC = 5.0
 SESSION_HEALTH_INTERVAL_SEC = 20.0
 SESSION_RECLAIM_COOLDOWN_SEC = 15.0
+
+
+def _apply_size_scale(scale: int) -> None:
+    """Map slider 1–4 onto the active instrument's dollar ladder → lots."""
+    global SIZE_SCALE, LOTS, TP1_LOTS, BASE_LOTS
+    global BASE_RISK_DOLLARS, STOP_RISK_DOLLARS, TARGET_RISK_DOLLARS
+    global RISK_STEPS_DOLLARS
+    scale = max(1, min(4, int(scale)))
+    sizing = lots_for_dollar_scale(
+        INSTRUMENT, scale, stop_pts=STOP_TICKS / 4.0
+    )
+    SIZE_SCALE = scale
+    LOTS = int(sizing["lots"])
+    TP1_LOTS = int(sizing["tp1_lots"])
+    base_sizing = lots_for_dollar_scale(
+        INSTRUMENT, 1, stop_pts=STOP_TICKS / 4.0
+    )
+    BASE_LOTS = int(base_sizing["lots"])
+    BASE_RISK_DOLLARS = float(sizing["base_risk_dollars"])
+    TARGET_RISK_DOLLARS = float(sizing["target_risk_dollars"])
+    STOP_RISK_DOLLARS = float(sizing["stop_risk_dollars"])
+    RISK_STEPS_DOLLARS = [float(x) for x in sizing["risk_steps_dollars"]]
+
+
+def apply_instrument_profile(
+    instrument: str,
+    *,
+    enabled: Optional[list[str]] = None,
+    size_scale: Optional[int] = None,
+) -> dict:
+    """Load dollar-matched champion rules for MNQ or MES into module globals."""
+    global INSTRUMENT, STOP_TICKS, TP1_TICKS, MOVE_BE, OPP_PULL_TICKS
+    global NO_FRIDAY, ATR_MULT, ATR_LOOKBACK_DAYS, TP1_MIN_TICKS, TP1_MAX_TICKS
+    global MIN_POC_DIST, TICK_CENTS, TOPSTEP_SYMBOL_SEARCH, ENABLED_INSTRUMENTS
+
+    key = (instrument or "mnq").strip().lower()
+    if key not in ("mnq", "mes"):
+        raise KeyError(f"Unknown instrument {instrument!r}")
+    if enabled is not None:
+        en = {e.strip().lower() for e in enabled if e}
+        en = {e for e in en if e in ("mnq", "mes")}
+        if not en:
+            raise ValueError("At least one of MNQ/MES must be enabled")
+        ENABLED_INSTRUMENTS = en
+    elif key not in ENABLED_INSTRUMENTS:
+        # Active switch without an explicit enable list → exclusive to that symbol
+        ENABLED_INSTRUMENTS = {key}
+    if key not in ENABLED_INSTRUMENTS:
+        raise ValueError(
+            f"{key.upper()} is not enabled; enable it or pick an enabled instrument"
+        )
+
+    p = champion_params(key)
+    INSTRUMENT = key
+    STOP_TICKS = int(p["stop_ticks"])
+    TP1_TICKS = int(p["tp1_ticks"])
+    MOVE_BE = bool(p["move_be"])
+    OPP_PULL_TICKS = int(p["opp_pull_ticks"])
+    NO_FRIDAY = bool(p["no_friday"])
+    ATR_MULT = float(p["atr_mult"])
+    ATR_LOOKBACK_DAYS = int(p["atr_lookback_days"])
+    TP1_MIN_TICKS = int(p["tp1_min_ticks"])
+    TP1_MAX_TICKS = int(p["tp1_max_ticks"])
+    MIN_POC_DIST = int(p["min_poc_dist"])
+    TICK_CENTS = int(p["tick_cents"])
+    if size_scale is not None:
+        _apply_size_scale(size_scale)
+    else:
+        _apply_size_scale(SIZE_SCALE)
+    # Only override symbol search when not pinned to a specific contract id
+    if not TOPSTEP_CONTRACT_ID:
+        TOPSTEP_SYMBOL_SEARCH = p["symbol_search"]
+    return instrument_status()
+
+
+def instrument_status() -> dict:
+    runner_lots = max(0, LOTS - TP1_LOTS)
+    return {
+        "instrument": INSTRUMENT,
+        "enabled": sorted(ENABLED_INSTRUMENTS),
+        "both_enabled": ENABLED_INSTRUMENTS >= {"mnq", "mes"},
+        "symbol_search": TOPSTEP_SYMBOL_SEARCH,
+        "stop_ticks": STOP_TICKS,
+        "stop_pts": STOP_TICKS / 4.0,
+        "tp1_fallback_pts": TP1_TICKS / 4.0,
+        "opp_pull_ticks": OPP_PULL_TICKS,
+        "push_pts": abs(OPP_PULL_TICKS) / 4.0,
+        "min_poc_pts": MIN_POC_DIST / 4.0,
+        "tick_cents": TICK_CENTS,
+        "tick_value": TICK_CENTS / 100.0,
+        "point_value": TICK_CENTS * 4 / 100.0,
+        "move_be": MOVE_BE,
+        "no_friday": NO_FRIDAY,
+        "atr_mult": ATR_MULT,
+        "atr_lookback_days": ATR_LOOKBACK_DAYS,
+        "tp1_min_pts": TP1_MIN_TICKS / 4.0,
+        "tp1_max_pts": TP1_MAX_TICKS / 4.0,
+        "size_scale": SIZE_SCALE,
+        "base_risk_dollars": BASE_RISK_DOLLARS,
+        "target_risk_dollars": TARGET_RISK_DOLLARS,
+        "stop_risk_dollars": STOP_RISK_DOLLARS,
+        "risk_steps_dollars": list(RISK_STEPS_DOLLARS),
+        "base_lots": BASE_LOTS,
+        "lots": LOTS,
+        "tp1_lots": TP1_LOTS,
+        "runner_lots": runner_lots,
+    }
+
+
+# Apply env/default instrument at import
+apply_instrument_profile(getattr(settings, "instrument", "mnq") or "mnq")
 
 
 # ============================================================================
@@ -95,6 +218,12 @@ class RunnerTPRequest(BaseModel):
 class AtrLookbackRequest(BaseModel):
     """Manual 5-day mean ATR in points (ATR(14) on 15m RTH). null clears."""
     atr_pts: Optional[float] = None
+
+
+class InstrumentRequest(BaseModel):
+    instrument: str  # mnq | mes — active geometry / contract
+    enabled: Optional[list[str]] = None  # subset of mnq, mes
+    size_scale: Optional[int] = None  # 1–4× base 2-lot risk
 
 
 class State(Enum):
@@ -118,6 +247,7 @@ class Leg:
     target: int = 0
     stop: int = 0
     kind: str = ""  # "tp1", "opp"
+    qty: int = 1  # contracts on this leg (scales with SIZE_SCALE)
     filled_price: Optional[int] = None
     filled_time: Optional[datetime] = None
 
@@ -543,7 +673,7 @@ class KTwoLot60Engine:
                 ch = (ref_price - self.position.entry_price) * (
                     self.position.direction
                 )
-                unrealized += ch * TICK_CENTS
+                unrealized += ch * TICK_CENTS * max(1, int(leg.qty))
         return unrealized
 
     def _mark_equity(self, unrealized_cents: int):
@@ -692,20 +822,30 @@ class KTwoLot60Engine:
             tp1_ticks = TP1_TICKS
         self._entry_tp1_ticks = tp1_ticks
 
+        tp1_qty = max(1, int(TP1_LOTS))
+        runner_qty = max(0, int(LOTS) - tp1_qty)
+
         # Leg 1: ATR-sized TP1 (champion) / static fallback
         self.position.legs[0].open = True
         self.position.legs[0].target = price + direction * tp1_ticks
         self.position.legs[0].stop = stop
         self.position.legs[0].kind = "tp1"
+        self.position.legs[0].qty = tp1_qty
 
-        # Leg 2: Opposite VA edge ± pull/push (champion: +25pt beyond)
+        # Leg 2: Opposite VA edge ± pull/push (skipped on 1-lot size)
         opp_target = self.profile.val if direction == -1 else self.profile.vah
         if OPP_PULL_TICKS != 0:
             opp_target = opp_target - direction * OPP_PULL_TICKS
-        self.position.legs[1].open = True
-        self.position.legs[1].target = opp_target
-        self.position.legs[1].stop = stop
-        self.position.legs[1].kind = "opp"
+        if runner_qty > 0:
+            self.position.legs[1].open = True
+            self.position.legs[1].target = opp_target
+            self.position.legs[1].stop = stop
+            self.position.legs[1].kind = "opp"
+            self.position.legs[1].qty = runner_qty
+        else:
+            self.position.legs[1].open = False
+            self.position.legs[1].qty = 0
+            self.position.legs[1].kind = "opp"
 
         self.total_commission_cents += LOTS * COMMISSION_CENTS
 
@@ -727,6 +867,9 @@ class KTwoLot60Engine:
                 vah=self._px(self.profile.vah),
                 val=self._px(self.profile.val),
                 qty=LOTS,
+                tp1_lots=tp1_qty,
+                runner_lots=runner_qty,
+                size_scale=SIZE_SCALE,
             )
             self.diag.state_change(
                 self.state.value,
@@ -739,17 +882,24 @@ class KTwoLot60Engine:
             "direction": "short" if direction == -1 else "long",
             "price": price,
             "quantity": LOTS,
+            "size_scale": SIZE_SCALE,
             "legs": [
                 {
                     "target": self.position.legs[0].target,
                     "stop": stop,
                     "kind": "tp1",
+                    "qty": tp1_qty,
                 },
-                {
-                    "target": self.position.legs[1].target,
-                    "stop": stop,
-                    "kind": "opp",
-                },
+                *(
+                    [{
+                        "target": self.position.legs[1].target,
+                        "stop": stop,
+                        "kind": "opp",
+                        "qty": runner_qty,
+                    }]
+                    if runner_qty > 0
+                    else []
+                ),
             ],
             "timestamp": ts.isoformat(),
         }
@@ -770,11 +920,13 @@ class KTwoLot60Engine:
                 "target": pos.legs[0].target,
                 "stop": stop,
                 "kind": pos.legs[0].kind,
+                "qty": max(1, int(pos.legs[0].qty)),
             },
             {
                 "target": pos.legs[1].target,
                 "stop": stop,
                 "kind": pos.legs[1].kind,
+                "qty": max(1, int(pos.legs[1].qty)),
             },
         ]
 
@@ -814,16 +966,18 @@ class KTwoLot60Engine:
                 fill = leg.stop + STOP_SLIP_TICKS
 
             if stop_hit:
+                qty = max(1, int(leg.qty))
                 leg.open = False
                 leg.filled_price = fill
                 leg.filled_time = ts
                 ch = (fill - pos.entry_price) * pos.direction
-                pos.gross_pnl_cents += ch * TICK_CENTS
+                pos.gross_pnl_cents += ch * TICK_CENTS * qty
                 actions.append({
                     "action": "exit",
                     "leg": i,
                     "kind": leg.kind,
                     "price": fill,
+                    "quantity": qty,
                     "reason": "stop",
                     "timestamp": ts.isoformat(),
                 })
@@ -834,6 +988,7 @@ class KTwoLot60Engine:
                         reason="stop",
                         leg=i,
                         kind=leg.kind,
+                        qty=qty,
                         fill=self._px(fill),
                         entry=self._px(pos.entry_price),
                     )
@@ -849,16 +1004,18 @@ class KTwoLot60Engine:
                 fill = leg.target
 
             if target_hit:
+                qty = max(1, int(leg.qty))
                 leg.open = False
                 leg.filled_price = fill
                 leg.filled_time = ts
                 ch = (fill - pos.entry_price) * pos.direction
-                pos.gross_pnl_cents += ch * TICK_CENTS
+                pos.gross_pnl_cents += ch * TICK_CENTS * qty
                 actions.append({
                     "action": "exit",
                     "leg": i,
                     "kind": leg.kind,
                     "price": fill,
+                    "quantity": qty,
                     "reason": "target",
                     "timestamp": ts.isoformat(),
                 })
@@ -869,6 +1026,7 @@ class KTwoLot60Engine:
                         reason="target",
                         leg=i,
                         kind=leg.kind,
+                        qty=qty,
                         fill=self._px(fill),
                         entry=self._px(pos.entry_price),
                     )
@@ -913,16 +1071,18 @@ class KTwoLot60Engine:
 
         for i, leg in enumerate(pos.legs):
             if leg.open:
+                qty = max(1, int(leg.qty))
                 leg.open = False
                 leg.filled_price = fill
                 leg.filled_time = ts
                 ch = (fill - pos.entry_price) * pos.direction
-                pos.gross_pnl_cents += ch * TICK_CENTS
+                pos.gross_pnl_cents += ch * TICK_CENTS * qty
                 actions.append({
                     "action": "exit",
                     "leg": i,
                     "kind": leg.kind,
                     "price": fill,
+                    "quantity": qty,
                     "reason": reason,
                     "timestamp": ts.isoformat(),
                 })
@@ -933,6 +1093,7 @@ class KTwoLot60Engine:
                         reason=reason,
                         leg=i,
                         kind=leg.kind,
+                        qty=qty,
                         fill=self._px(fill),
                         entry=self._px(pos.entry_price),
                     )
@@ -947,7 +1108,7 @@ class KTwoLot60Engine:
     def _close_n_legs(
         self, n: int, reason: str, price: int, ts: datetime
     ) -> list[dict]:
-        """Close up to n open legs at mark (broker size reconciliation)."""
+        """Close up to n contracts at mark (broker size reconciliation)."""
         actions = []
         pos = self.position
         if not pos or n <= 0:
@@ -958,22 +1119,29 @@ class KTwoLot60Engine:
             if pos.direction == 1
             else price + STOP_SLIP_TICKS
         )
-        closed = 0
+        remaining = int(n)
         for i, leg in enumerate(pos.legs):
-            if closed >= n:
+            if remaining <= 0:
                 break
             if not leg.open:
                 continue
-            leg.open = False
-            leg.filled_price = fill
-            leg.filled_time = ts
+            leg_qty = max(1, int(leg.qty))
+            take = min(leg_qty, remaining)
             ch = (fill - pos.entry_price) * pos.direction
-            pos.gross_pnl_cents += ch * TICK_CENTS
+            pos.gross_pnl_cents += ch * TICK_CENTS * take
+            if take >= leg_qty:
+                leg.open = False
+                leg.filled_price = fill
+                leg.filled_time = ts
+                leg.qty = 0
+            else:
+                leg.qty = leg_qty - take
             actions.append({
                 "action": "exit",
                 "leg": i,
                 "kind": leg.kind,
                 "price": fill,
+                "quantity": take,
                 "reason": reason,
                 "timestamp": ts.isoformat(),
             })
@@ -984,10 +1152,11 @@ class KTwoLot60Engine:
                     reason=reason,
                     leg=i,
                     kind=leg.kind,
+                    qty=take,
                     fill=self._px(fill),
                     entry=self._px(pos.entry_price),
                 )
-            closed += 1
+            remaining -= take
 
         if not any(leg.open for leg in pos.legs):
             actions.extend(self._record_trade(ts))
@@ -999,9 +1168,15 @@ class KTwoLot60Engine:
         return actions
 
     def open_leg_count(self) -> int:
+        """Open contract count (sum of leg qty), used for broker sync."""
         if not self.position:
             return 0
-        return sum(1 for leg in self.position.legs if leg.open)
+        return sum(
+            max(1, int(leg.qty)) for leg in self.position.legs if leg.open
+        )
+
+    def remaining_stop_qty(self) -> int:
+        return self.open_leg_count()
 
     def _record_trade(self, ts: datetime) -> list[dict]:
         """Record completed trade to history."""
@@ -1113,20 +1288,18 @@ class KTwoLot60Engine:
             "can_enter": can_enter,
             "daily_trades": len(self.daily_trades),
             "total_commission": self.total_commission_cents / 100.0,
-            "champion": {
-                "move_be": MOVE_BE,
-                "opp_pull_ticks": OPP_PULL_TICKS,
-                "no_friday": NO_FRIDAY,
-                "atr_mult": ATR_MULT,
-                "atr_lookback_days": ATR_LOOKBACK_DAYS,
-                "atr_timeframe": "15m RTH ATR(14)",
-            },
+            "instrument": INSTRUMENT,
+            "champion": instrument_status(),
             "atr": {
                 "manual_pts": self._manual_atr_pts,
                 "lookback_pts": None if atr_ticks is None else atr_ticks / 4.0,
                 "lookback_ticks": atr_ticks,
                 "tp1_ticks": tp1_ticks,
                 "tp1_pts": None if tp1_ticks is None else tp1_ticks / 4.0,
+                "tp1_dollars": (
+                    None if tp1_ticks is None
+                    else (tp1_ticks * TICK_CENTS) / 100.0
+                ),
                 "source": self._atr_source(),
                 "history_days": len(self._atr_history),
                 "warm": atr_warm,
@@ -1158,8 +1331,11 @@ class KTwoLot60Engine:
             "entry": pos.entry_price / 4.0,
             "tp1": tp1.target / 4.0 if tp1 and tp1.open else None,
             "tp1_open": bool(tp1 and tp1.open),
+            "tp1_lots": max(1, int(tp1.qty)) if tp1 and tp1.open else 0,
             "runner": opp.target / 4.0 if opp and opp.open else None,
             "runner_open": bool(opp and opp.open),
+            "runner_lots": max(1, int(opp.qty)) if opp and opp.open else 0,
+            "lots": self.open_leg_count(),
             "stop": stop,
             "stop_open": stop is not None,
         }
@@ -1449,20 +1625,27 @@ class TopstepClient:
         direction: str,
         legs: list[dict],
     ) -> dict:
-        """Place stop (2), TP1 limit (1), and runner limit (1) after entry."""
-        if len(legs) < 2:
-            raise RuntimeError("Exit brackets require tp1 and runner legs")
+        """Place stop (all lots), TP1 limit, and optional runner limit."""
+        if not legs:
+            raise RuntimeError("Exit brackets require at least a TP1 leg")
 
         exit_side = self.SIDE_ASK if direction == "long" else self.SIDE_BID
         tp1_px = legs[0]["target"] / 4.0
-        opp_px = legs[1]["target"] / 4.0
         stop_px = legs[0]["stop"] / 4.0
+        tp1_qty = max(1, int(legs[0].get("qty") or TP1_LOTS))
+        runner_qty = 0
+        opp_px = None
+        if len(legs) >= 2:
+            runner_qty = max(0, int(legs[1].get("qty") or 0))
+            if runner_qty > 0:
+                opp_px = legs[1]["target"] / 4.0
+        stop_qty = tp1_qty + runner_qty
 
         # Place protective stop first
         stop = await self.place_order(
             contract_id=contract_id,
             side=exit_side,
-            size=LOTS,
+            size=stop_qty,
             order_type=self.ORDER_TYPE_STOP,
             stop_price=stop_px,
             custom_tag=f"stop-{uuid.uuid4().hex[:10]}",
@@ -1470,23 +1653,30 @@ class TopstepClient:
         tp1 = await self.place_order(
             contract_id=contract_id,
             side=exit_side,
-            size=1,
+            size=tp1_qty,
             order_type=self.ORDER_TYPE_LIMIT,
             limit_price=tp1_px,
             custom_tag=f"tp1-{uuid.uuid4().hex[:10]}",
         )
-        opp = await self.place_order(
-            contract_id=contract_id,
-            side=exit_side,
-            size=1,
-            order_type=self.ORDER_TYPE_LIMIT,
-            limit_price=opp_px,
-            custom_tag=f"opp-{uuid.uuid4().hex[:10]}",
-        )
+        opp = None
+        if runner_qty > 0 and opp_px is not None:
+            opp = await self.place_order(
+                contract_id=contract_id,
+                side=exit_side,
+                size=runner_qty,
+                order_type=self.ORDER_TYPE_LIMIT,
+                limit_price=opp_px,
+                custom_tag=f"opp-{uuid.uuid4().hex[:10]}",
+            )
         return {
             "tp1": tp1,
             "opp": opp,
             "stop": stop,
+            "sizes": {
+                "tp1": tp1_qty,
+                "runner": runner_qty,
+                "stop": stop_qty,
+            },
             "prices": {"tp1": tp1_px, "runner": opp_px, "stop": stop_px},
         }
 
@@ -1630,8 +1820,8 @@ class TopstepClient:
             )
             return {"action": "enter", "broker": result}
 
-        # Exit one strategy leg (1 contract) via partial close when possible.
-        size = 1
+        # Exit one strategy leg (scaled qty) via partial close when possible.
+        size = max(1, int(action.get("quantity") or 1))
         reason = action.get("reason")
         if reason in ("session_close", "manual_close"):
             result = await self.close_contract(contract_id)
@@ -1719,39 +1909,99 @@ def _flatten_broker_log(result: dict) -> dict:
     }
 
 
-def list_sessions(sessions_dir: Path = SESSIONS_DIR) -> list[dict]:
-    """Load session metadata from manifest.json."""
-    manifest_path = sessions_dir / "manifest.json"
+def _sessions_from_manifest(
+    manifest_path: Path,
+    dataset: str = "",
+    instrument: Optional[str] = None,
+) -> list[dict]:
     if not manifest_path.exists():
         return []
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    man_inst = str(manifest.get("instrument") or "mnq").lower()
+    if instrument and man_inst != instrument.lower():
+        return []
+    root = manifest_path.parent
     sessions = []
     for row in manifest.get("sessions", []):
         sessions.append({
             "date": row.get("date_eastern"),
             "file": row.get("file"),
-            "records": row.get("records"),
+            "records": row.get("ticks") or row.get("records"),
             "session_class": row.get("session_class"),
             "include_in_primary": row.get("include_in_primary", False),
-            "low": row.get("low"),
-            "high": row.get("high"),
+            "low": row.get("px_lo") or row.get("low"),
+            "high": row.get("px_hi") or row.get("high"),
             "note": row.get("note") or "",
+            "dataset": dataset or root.name,
+            "instrument": man_inst,
+            "sessions_dir": str(root),
         })
-    sessions.sort(key=lambda s: s["date"] or "", reverse=True)
     return sessions
 
 
+def list_sessions(
+    sessions_dir: Path = SESSIONS_DIR,
+    instrument: Optional[str] = None,
+) -> list[dict]:
+    """Load session metadata from legacy dir + output/datasets manifests."""
+    sessions: list[dict] = []
+    # Legacy single folder
+    sessions.extend(
+        _sessions_from_manifest(
+            sessions_dir / "manifest.json",
+            dataset=sessions_dir.name,
+            instrument=instrument,
+        )
+    )
+    if DATASETS_DIR.exists():
+        for man in sorted(DATASETS_DIR.glob("*/manifest.json")):
+            sessions.extend(
+                _sessions_from_manifest(
+                    man,
+                    dataset=man.parent.name,
+                    instrument=instrument,
+                )
+            )
+    # Prefer newest dataset for duplicate dates
+    by_date: dict[str, dict] = {}
+    for row in sessions:
+        d = row.get("date") or ""
+        if not d:
+            continue
+        prev = by_date.get(d)
+        if prev is None or (row.get("dataset") or "") >= (prev.get("dataset") or ""):
+            by_date[d] = row
+    out = list(by_date.values())
+    out.sort(key=lambda s: s["date"] or "", reverse=True)
+    return out
+
+
 def resolve_session_file(
-    session_date: str, sessions_dir: Path = SESSIONS_DIR
+    session_date: str,
+    sessions_dir: Optional[Path] = None,
+    instrument: Optional[str] = None,
 ) -> Path:
-    """Resolve a session date to its .npy path."""
-    for row in list_sessions(sessions_dir):
-        if row["date"] == session_date:
-            path = sessions_dir / row["file"]
-            if not path.exists():
-                raise FileNotFoundError(f"Session file missing: {path}")
+    """Resolve a session date to its .npz/.npy path."""
+    for row in list_sessions(instrument=instrument or INSTRUMENT):
+        if row["date"] != session_date:
+            continue
+        root = Path(row.get("sessions_dir") or sessions_dir or SESSIONS_DIR)
+        path = root / row["file"]
+        if path.exists():
             return path
-    # Fall back to conventional filename
+        # allow .npy alias
+        alt = root / f"{session_date}.npy"
+        if alt.exists():
+            return alt
+        raise FileNotFoundError(f"Session file missing: {path}")
+    if sessions_dir is None:
+        sessions_dir = SESSIONS_DIR
+    path = sessions_dir / f"{session_date}.npz"
+    if path.exists():
+        return path
     path = sessions_dir / f"{session_date}.npy"
     if path.exists():
         return path
@@ -2026,10 +2276,17 @@ class ConnectionManager:
         return brackets
 
     async def on_single_leg_filled_broker(self, leg_key: str = "tp1"):
-        """After one leg closes, shrink stop to 1 lot; BE@TP1 moves stop price."""
+        """After one leg closes, shrink stop to remaining qty; BE@TP1 moves stop."""
         self.working_exits[leg_key] = None
         stop_id = self.working_exits.get("stop")
         if not stop_id or not self.topstep or not TOPSTEP_ENABLE_ORDERS:
+            return
+        remain = (
+            self.engine.remaining_stop_qty()
+            if self.engine
+            else max(1, LOTS - TP1_LOTS)
+        )
+        if remain <= 0:
             return
         stop_price = None
         if MOVE_BE and leg_key == "tp1" and self.engine:
@@ -2038,13 +2295,13 @@ class ConnectionManager:
                 stop_price = self.engine.position.entry_price / 4.0
         try:
             result = await self.topstep.modify_order(
-                stop_id, size=1, stop_price=stop_price
+                stop_id, size=remain, stop_price=stop_price
             )
             if self.diag:
                 self.diag.info(
                     "stop_resize",
                     orderId=stop_id,
-                    size=1,
+                    size=remain,
                     stopPrice=stop_price,
                     move_be=bool(stop_price is not None),
                     success=result.get("success"),
@@ -2055,7 +2312,7 @@ class ConnectionManager:
                 "data": {
                     "action": "stop_resize",
                     "broker": result,
-                    "size": 1,
+                    "size": remain,
                     "stopPrice": stop_price,
                 },
             })
@@ -2405,7 +2662,7 @@ class ConnectionManager:
                 note = "engine_trimmed_to_broker"
                 desync = True
                 # Likely TP1 fill at broker — resize stop to remaining size
-                if abs_size == 1:
+                if abs_size > 0 and abs_size <= max(1, LOTS - TP1_LOTS):
                     await self.on_single_leg_filled_broker("tp1")
             elif abs_size > engine_legs:
                 note = "broker_larger_than_engine"
@@ -2597,7 +2854,7 @@ class ConnectionManager:
         speed: Union[str, float] = 50,
     ):
         """Replay a historical RTH session from output/sessions/*.npy."""
-        path = resolve_session_file(session_date)
+        path = resolve_session_file(session_date, instrument=INSTRUMENT)
         data = await asyncio.to_thread(np.load, path)
 
         prices = np.ascontiguousarray(data["last"], dtype=np.int32)
@@ -2615,9 +2872,14 @@ class ConnectionManager:
             ),
         })
 
-        poc_arr, vah_arr, val_arr = await asyncio.to_thread(
-            rth_profile_for_session, prices, sizes, stamps
-        )
+        base, size = price_window(int(prices.min()), int(prices.max()))
+
+        def _build_profile():
+            return sweep_rth_profile(
+                prices, sizes, stamps, base=base, size=size
+            )
+
+        poc_arr, vah_arr, val_arr = await asyncio.to_thread(_build_profile)
 
         speed_key = (
             str(speed).lower()
@@ -2853,8 +3115,9 @@ class ConnectionManager:
                             self.working_exits[leg_key] = None
 
                         signed = await self._broker_signed_for_contract()
-                        if abs(signed) >= 2:
-                            # Limit may not have filled yet — market out 1 lot
+                        exit_qty = max(1, int(action.get("quantity") or 1))
+                        if abs(signed) >= exit_qty:
+                            # Limit may not have filled yet — market out leg qty
                             result = await self.topstep.execute_strategy_action(
                                 action,
                                 contract_id=self.contract_id,
@@ -3456,15 +3719,54 @@ async def websocket_endpoint(websocket: WebSocket):
 
 
 @app.get("/api/sessions")
-async def get_sessions():
+async def get_sessions(instrument: Optional[str] = None):
     """List local historical sessions available for replay."""
-    sessions = list_sessions()
+    inst = (instrument or INSTRUMENT).lower()
+    sessions = list_sessions(instrument=inst)
     return {
         "success": True,
+        "instrument": inst,
         "sessions_dir": str(SESSIONS_DIR),
+        "datasets_dir": str(DATASETS_DIR),
         "count": len(sessions),
         "sessions": sessions,
+        "champion": instrument_status(),
     }
+
+
+@app.get("/api/strategy/instrument")
+async def get_instrument_api():
+    return {"success": True, **instrument_status()}
+
+
+@app.post("/api/strategy/instrument")
+async def set_instrument_api(payload: InstrumentRequest):
+    """Switch MNQ/MES geometry, enabled set, and/or lot size scale.
+
+    Blocked while a strategy is running.
+    """
+    if manager.running:
+        return {
+            "success": False,
+            "error": "Stop the strategy before changing instrument / size",
+        }
+    try:
+        info = apply_instrument_profile(
+            payload.instrument,
+            enabled=payload.enabled,
+            size_scale=payload.size_scale,
+        )
+        # Clear Topstep client so next live start re-resolves the contract
+        if manager.topstep:
+            try:
+                await manager.topstep.close()
+            except Exception:
+                pass
+            manager.topstep = None
+            manager.contract_id = None
+        return {"success": True, **info}
+    except (KeyError, ValueError) as e:
+        return {"success": False, "error": str(e)}
 
 
 @app.get("/api/account")
