@@ -1,5 +1,10 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from instruments import champion_params
+
+
+_champ = champion_params("mnq")
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
@@ -22,10 +27,21 @@ class Settings(BaseSettings):
     # (still only against whatever account Topstep returns — often simulated)
     topstep_enable_orders: bool = True
 
-    # Strategy parameters (can also come from env)
-    stop_ticks: int = 240   # 60 points
+    # Instrument: mnq | mes (loads dollar-matched champion geometry)
+    instrument: str = "mnq"
+
+    # Strategy parameters (defaults = MNQ champion; overridden by instrument)
+    stop_ticks: int = _champ["stop_ticks"]
     lots: int = 2
-    tp1_ticks: int = 160    # 40 points
+    tp1_ticks: int = _champ["tp1_ticks"]
+    move_be: bool = True
+    opp_pull_ticks: int = _champ["opp_pull_ticks"]
+    no_friday: bool = True
+    atr_mult: float = 0.75
+    atr_lookback_days: int = 5
+    tp1_min_ticks: int = _champ["tp1_min_ticks"]
+    tp1_max_ticks: int = _champ["tp1_max_ticks"]
+    tick_cents: int = _champ["tick_cents"]
 
 
 settings = Settings()

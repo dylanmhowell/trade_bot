@@ -12,15 +12,18 @@ from zoneinfo import ZoneInfo
 import numpy as np
 from numba import njit
 
+from instruments import champion_params, get_instrument
+
 
 EASTERN = ZoneInfo("America/New_York")
 UTC = timezone.utc
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
-BASE = 80_000
-SIZE = 80_000
+# Default quarter-point histogram window (overridden per dataset/session).
+BASE = 60_000
+SIZE = 100_000
 MAX_TRADES = 5_000
-MAX_LOTS = 4
+MAX_LOTS = 8  # allow up to 4× size scale (base 2 lots)
 
 TICK_CENTS = 50
 COMMISSION_CENTS = 50
@@ -78,12 +81,17 @@ class Variant:
     # >0 → must have been outside continuously for that long.
     vwap_sigma: float = 0.0
     vwap_persist_secs: int = 0
-    # Pull opp-VA runner target toward entry (ticks). Helps when price
-    # stalls just short of the far VA edge.
+    # Offset opp-VA runner vs the far edge at entry (ticks).
+    # Positive = toward entry (pull in); negative = beyond VA (push out).
     opp_pull_ticks: int = 0
     # Move surviving stops to entry once price reaches the entry-time POC
     # in the trade's favor (distinct from move_be, which fires on TP1 fill).
     be_on_poc: bool = False
+    no_friday: bool = False
+    # When >0 with atr_mult: TP1 = clamp(mean(prior N days' ATR) * atr_mult)
+    # instead of developing intraday ATR.
+    atr_lookback_days: int = 0
+    tp1_max_ticks: int = 0      # 0 → use module TP1_MAX_TICKS
     family: str = "legacy"
     note: str = ""
 
@@ -211,6 +219,21 @@ RUNNER_PULL_VARIANTS = [
     for pts in (5, 10, 15, 20, 25)
 ]
 
+# Opp-VA runner pushed beyond the far edge (same offsets the other way)
+RUNNER_PUSH_VARIANTS = [
+    _k60(name="TP1_40pt", tp1_ticks=160, family="runner_push",
+         note="control: TP1 40pt, opp VA exact"),
+] + [
+    _k60(
+        name=f"TP1_40_push{pts}pt",
+        tp1_ticks=160,
+        opp_pull_ticks=-(pts * 4),
+        family="runner_push",
+        note=f"TP1 40pt; opp VA {pts}pt beyond far edge at signal",
+    )
+    for pts in (5, 10, 15, 20, 25)
+]
+
 # Breakeven triggers on production 40pt base
 BE_POC_VARIANTS = [
     _k60(name="TP1_40pt", tp1_ticks=160, family="be_poc",
@@ -222,6 +245,212 @@ BE_POC_VARIANTS = [
     _k60(name="TP1_40_be_poc_tp1", tp1_ticks=160, move_be=True,
          be_on_poc=True, family="be_poc",
          note="BE on POC reach or TP1 fill, whichever first"),
+]
+
+# Shortlist for OOS / holdout checks (production candidates)
+CHAMPION_VARIANTS = [
+    _k60(name="K_two_lot_60", family="champion",
+         note="original TP1 20pt + opp VA, 60pt stop"),
+    _k60(name="TP1_40pt", tp1_ticks=160, family="champion",
+         note="production TP1 40pt, no BE"),
+    _k60(name="TP1_40_be_tp1", tp1_ticks=160, move_be=True, family="champion",
+         note="40pt + BE after TP1"),
+    _k60(name="TP1_40_be_tp1_push25pt", tp1_ticks=160, move_be=True,
+         opp_pull_ticks=-100, family="champion",
+         note="40pt + BE@TP1 + opp VA +25pt (primary favorite)"),
+]
+
+# Same champions with no Friday entries
+CHAMPION_NOFRI_VARIANTS = [
+    _k60(name=f"{v.name}_nofri", tp1_ticks=v.tp1_ticks, move_be=v.move_be,
+         opp_pull_ticks=v.opp_pull_ticks, no_friday=True, family="champion_nofri",
+         note=f"{v.note}; no Friday entries")
+    for v in CHAMPION_VARIANTS
+]
+
+# TP1 = 0.75 × mean(prior 5 trading days' RTH ATR); optional BE/push/nofri
+ATR5_VARIANTS = [
+    _k60(name="ATR5_x0p75", atr_mult=0.75, atr_lookback_days=5,
+         tp1_max_ticks=400, family="atr5",
+         note="TP1=0.75×mean ATR(prior 5 days); clamp 15–100pt"),
+    _k60(name="ATR5_x0p75_be", atr_mult=0.75, atr_lookback_days=5,
+         tp1_max_ticks=400, move_be=True, family="atr5",
+         note="ATR5×0.75 + BE after TP1"),
+    _k60(name="ATR5_x0p75_be_push25", atr_mult=0.75, atr_lookback_days=5,
+         tp1_max_ticks=400, move_be=True, opp_pull_ticks=-100, family="atr5",
+         note="ATR5×0.75 + BE@TP1 + opp VA +25pt"),
+    _k60(name="ATR5_x0p75_nofri", atr_mult=0.75, atr_lookback_days=5,
+         tp1_max_ticks=400, no_friday=True, family="atr5",
+         note="ATR5×0.75; no Friday entries"),
+    _k60(name="ATR5_x0p75_be_nofri", atr_mult=0.75, atr_lookback_days=5,
+         tp1_max_ticks=400, move_be=True, no_friday=True, family="atr5",
+         note="ATR5×0.75 + BE; no Friday"),
+    _k60(name="ATR5_x0p75_be_push25_nofri", atr_mult=0.75, atr_lookback_days=5,
+         tp1_max_ticks=400, move_be=True, opp_pull_ticks=-100, no_friday=True,
+         family="atr5",
+         note="ATR5×0.75 + BE + push25; no Friday"),
+]
+
+
+def live_champion_variants(instrument: str = "mnq") -> list[Variant]:
+    """Dollar-matched production champion for MNQ or MES."""
+    p = champion_params(instrument)
+    label = instrument.upper()
+    return [
+        _k60(
+            name=f"{label}_ATR5_be_push_nofri",
+            stop_ticks=p["stop_ticks"],
+            tp1_ticks=p["tp1_ticks"],
+            min_poc_dist=p["min_poc_dist"],
+            move_be=True,
+            opp_pull_ticks=p["opp_pull_ticks"],
+            no_friday=True,
+            atr_mult=p["atr_mult"],
+            atr_lookback_days=p["atr_lookback_days"],
+            tp1_max_ticks=p["tp1_max_ticks"],
+            family="live_champion",
+            note=(
+                f"{label} champion: ATR5×0.75 + BE@TP1 + push "
+                f"{abs(p['opp_pull_ticks'])/4:.0f}pt + no Friday; "
+                f"stop {p['stop_ticks']/4:.0f}pt"
+            ),
+        ),
+    ]
+
+
+def mes_stop_variants() -> list[Variant]:
+    """MES champion stack with tighter stops (VA often cleaner on ES micros)."""
+    p = champion_params("mes")
+    out = []
+    for pts in (5, 10, 15, 24):
+        out.append(
+            _k60(
+                name=f"MES_stop{pts}pt_ATR5_be_push_nofri",
+                stop_ticks=pts * 4,
+                tp1_ticks=p["tp1_ticks"],
+                min_poc_dist=p["min_poc_dist"],
+                move_be=True,
+                opp_pull_ticks=p["opp_pull_ticks"],
+                no_friday=True,
+                atr_mult=p["atr_mult"],
+                atr_lookback_days=p["atr_lookback_days"],
+                tp1_max_ticks=p["tp1_max_ticks"],
+                family="mes_stops",
+                note=(
+                    f"MES stop {pts}pt (${pts * 5}); ATR5×0.75 + BE + push10 + nofri"
+                ),
+            )
+        )
+    # 5pt stop, 4 lots (2× size): 2 at TP1, 2 runners to opp VA + push
+    out.append(
+        _k60(
+            name="MES_stop5pt_4lot_ATR5_be_push_nofri",
+            stop_ticks=20,
+            lots=4,
+            tp1_ticks=p["tp1_ticks"],
+            tp1_lots=2,
+            min_poc_dist=p["min_poc_dist"],
+            move_be=True,
+            opp_pull_ticks=p["opp_pull_ticks"],
+            no_friday=True,
+            atr_mult=p["atr_mult"],
+            atr_lookback_days=p["atr_lookback_days"],
+            tp1_max_ticks=p["tp1_max_ticks"],
+            family="mes_stops",
+            note="MES stop 5pt ×4 lots (2@TP1 + 2 runners); ATR5 + BE + push10 + nofri",
+        )
+    )
+    # 5pt stop, 6 lots: 3 at TP1, 3 runners
+    out.append(
+        _k60(
+            name="MES_stop5pt_6lot_ATR5_be_push_nofri",
+            stop_ticks=20,
+            lots=6,
+            tp1_ticks=p["tp1_ticks"],
+            tp1_lots=3,
+            min_poc_dist=p["min_poc_dist"],
+            move_be=True,
+            opp_pull_ticks=p["opp_pull_ticks"],
+            no_friday=True,
+            atr_mult=p["atr_mult"],
+            atr_lookback_days=p["atr_lookback_days"],
+            tp1_max_ticks=p["tp1_max_ticks"],
+            family="mes_stops",
+            note="MES stop 5pt ×6 lots (3@TP1 + 3 runners); ATR5 + BE + push10 + nofri",
+        )
+    )
+    return out
+
+
+def mes_push_variants() -> list[Variant]:
+    """MES 5pt champion stack; sweep runner push beyond opp VA."""
+    p = champion_params("mes")
+    out = []
+    for pts in (0, 2, 5, 7, 10):
+        out.append(
+            _k60(
+                name=f"MES_stop5pt_push{pts}pt_ATR5_be_nofri",
+                stop_ticks=20,
+                tp1_ticks=p["tp1_ticks"],
+                min_poc_dist=p["min_poc_dist"],
+                move_be=True,
+                opp_pull_ticks=-(pts * 4),
+                no_friday=True,
+                atr_mult=p["atr_mult"],
+                atr_lookback_days=p["atr_lookback_days"],
+                tp1_max_ticks=p["tp1_max_ticks"],
+                family="mes_push",
+                note=(
+                    f"MES stop 5pt + push {pts}pt; ATR5×0.75 + BE + nofri"
+                ),
+            )
+        )
+    # Best geometry (push 0) at 2× / 3× size
+    for lots, tp1_lots in ((4, 2), (6, 3)):
+        out.append(
+            _k60(
+                name=f"MES_stop5pt_push0_ATR5_be_nofri_{lots}lot",
+                stop_ticks=20,
+                lots=lots,
+                tp1_lots=tp1_lots,
+                tp1_ticks=p["tp1_ticks"],
+                min_poc_dist=p["min_poc_dist"],
+                move_be=True,
+                opp_pull_ticks=0,
+                no_friday=True,
+                atr_mult=p["atr_mult"],
+                atr_lookback_days=p["atr_lookback_days"],
+                tp1_max_ticks=p["tp1_max_ticks"],
+                family="mes_push",
+                note=(
+                    f"MES stop 5pt + push 0 ×{lots} lots "
+                    f"({tp1_lots}@TP1 + {lots - tp1_lots} runner); ATR5 + BE + nofri"
+                ),
+            )
+        )
+    return out
+
+
+# Stack: BE-after-TP1 baseline + runner push beyond opp VA
+BE_PUSH_VARIANTS = [
+    _k60(name="TP1_40_be_tp1", tp1_ticks=160, move_be=True, family="be_push",
+         note="control: TP1 40pt + BE after TP1"),
+] + [
+    _k60(
+        name=f"TP1_40_be_tp1_push{pts}pt",
+        tp1_ticks=160,
+        move_be=True,
+        opp_pull_ticks=-(pts * 4),
+        family="be_push",
+        note=f"40pt + BE@TP1; opp VA {pts}pt beyond far edge",
+    )
+    for pts in (15, 20, 25)
+] + [
+    _k60(name="TP1_50_be_tp1", tp1_ticks=200, move_be=True, family="be_push",
+         note="side check: TP1 50pt + BE after TP1"),
+    _k60(name="TP1_50_be_tp1_push25pt", tp1_ticks=200, move_be=True,
+         opp_pull_ticks=-100, family="be_push",
+         note="side check: 50pt + BE@TP1 + opp VA +25pt"),
 ]
 
 VARIANTS = LEGACY_VARIANTS
@@ -414,9 +643,22 @@ def atr_15m_ticks(prices, stamps, length=ATR_LEN, bar_minutes=ATR_BAR_MINUTES):
     return out
 
 
+def session_mean_atr_ticks(prices, stamps):
+    """Mean warm RTH ATR(14,15m) for a session, in ticks. 0 if not warm."""
+    atr = atr_15m_ticks(prices, stamps)
+    warm = atr[atr > 0]
+    if len(warm) == 0:
+        return 0
+    return int(round(float(warm.mean())))
+
+
 # ---------------------------------------------------------- profile building
-def rth_profile_for_session(prices, sizes, stamps):
+def rth_profile_for_session(prices, sizes, stamps, base=None, size=None):
     """Build a developing profile from 09:30-16:00 Eastern ticks."""
+    if base is None:
+        base = BASE
+    if size is None:
+        size = SIZE
     eastern_times = [
         from_100ns(stamp).astimezone(EASTERN).time()
         for stamp in stamps
@@ -434,7 +676,9 @@ def rth_profile_for_session(prices, sizes, stamps):
     rth_prices = np.ascontiguousarray(prices[rth_indices], dtype=np.int32)
     rth_sizes = np.ascontiguousarray(sizes[rth_indices], dtype=np.int64)
 
-    rth_poc, rth_vah, rth_val = build_profile(rth_prices, rth_sizes)
+    rth_poc, rth_vah, rth_val = build_profile(
+        rth_prices, rth_sizes, int(base), int(size)
+    )
 
     full_poc = np.empty(len(prices), dtype=np.int32)
     full_vah = np.empty(len(prices), dtype=np.int32)
@@ -497,15 +741,15 @@ def self_test():
 
 
 @njit(cache=True)
-def build_profile(prices, sizes):
+def build_profile(prices, sizes, base, size):
     n = len(prices)
     poc_o = np.empty(n, np.int32)
     vah_o = np.empty(n, np.int32)
     val_o = np.empty(n, np.int32)
-    vol = np.zeros(SIZE, np.int64)
-    total, low, high, poc = 0, SIZE, -1, -1
+    vol = np.zeros(size, np.int64)
+    total, low, high, poc = 0, size, -1, -1
     for i in range(n):
-        b = prices[i] - BASE
+        b = prices[i] - base
         vol[b] += sizes[i]
         total += sizes[i]
         if b < low:
@@ -517,9 +761,9 @@ def build_profile(prices, sizes):
         elif vol[b] == vol[poc] and b > poc:
             poc = b
         alo, ahi = build_value_area(vol, low, high, poc, total)
-        poc_o[i] = poc + BASE
-        val_o[i] = alo + BASE
-        vah_o[i] = ahi + BASE
+        poc_o[i] = poc + base
+        val_o[i] = alo + base
+        vah_o[i] = ahi + base
     return poc_o, vah_o, val_o
 
 
@@ -532,7 +776,8 @@ def simulate(timestamps, prices, poc, vah, val_area, day_ids,
              min_poc_dist, move_be, trail_ticks,
              atr_ticks, atr_mult, tp1_min_ticks, tp1_max_ticks,
              tp2_ticks, tp2_at_poc, tp1_lots, entry_ok,
-             opp_pull_ticks, be_on_poc):
+             opp_pull_ticks, be_on_poc,
+             tick_cents, commission_cents):
     n = len(prices)
 
     trades = np.full((MAX_TRADES, STAT0 + 6), -1, np.int64)
@@ -573,9 +818,9 @@ def simulate(timestamps, prices, poc, vah, val_area, day_ids,
                     leg_open[k] = 0
                     leg_xt[k], leg_xp[k], leg_xr[k] = stamp, price, 5
                     ch = (price - entry) * position
-                    gross += ch * TICK_CENTS
-                    commission += COMMISSION_CENTS
-                    cash += ch * TICK_CENTS - COMMISSION_CENTS
+                    gross += ch * tick_cents
+                    commission += commission_cents
+                    cash += ch * tick_cents - commission_cents
             if tc < MAX_TRADES:
                 row = trades[tc]
                 row[0], row[1], row[2] = entry_time, entry, position
@@ -609,9 +854,9 @@ def simulate(timestamps, prices, poc, vah, val_area, day_ids,
                     leg_open[k] = 0
                     leg_xt[k], leg_xp[k], leg_xr[k] = stamp, s_fill, 2
                     ch = (s_fill - entry) * position
-                    gross += ch * TICK_CENTS
-                    commission += COMMISSION_CENTS
-                    cash += ch * TICK_CENTS - COMMISSION_CENTS
+                    gross += ch * tick_cents
+                    commission += commission_cents
+                    cash += ch * tick_cents - commission_cents
                     continue
 
                 tgt = leg_target[k]
@@ -628,9 +873,9 @@ def simulate(timestamps, prices, poc, vah, val_area, day_ids,
                     leg_open[k] = 0
                     leg_xt[k], leg_xp[k], leg_xr[k] = stamp, tgt, leg_kind[k]
                     ch = (tgt - entry) * position
-                    gross += ch * TICK_CENTS
-                    commission += COMMISSION_CENTS
-                    cash += ch * TICK_CENTS - COMMISSION_CENTS
+                    gross += ch * tick_cents
+                    commission += commission_cents
+                    cash += ch * tick_cents - commission_cents
                     # breakeven: when TP1 fills, every surviving leg's stop
                     # moves to the entry price.
                     if leg_kind[k] == RUNG_TP1:
@@ -780,9 +1025,8 @@ def simulate(timestamps, prices, poc, vah, val_area, day_ids,
                                     k >= n_tp1
                                     or (k >= 1 and use_poc_rung)):
                                 rp = cval if position == -1 else cvah
-                                if opp_pull_ticks > 0:
-                                    # Move target toward entry (long: down from
-                                    # VAH; short: up from VAL).
+                                if opp_pull_ticks != 0:
+                                    # +pull toward entry; -push beyond VA edge.
                                     rp = rp - position * opp_pull_ticks
                                 kind = RUNG_OPP
                             elif runner_ticks > 0:
@@ -817,7 +1061,7 @@ def simulate(timestamps, prices, poc, vah, val_area, day_ids,
                             entered = 0
                         else:
                             gross = 0
-                            commission = legs * COMMISSION_CENTS
+                            commission = legs * commission_cents
                             cash -= commission
                             nday += 1
                             cooldown = stamp + COOLDOWN_100NS
@@ -859,8 +1103,8 @@ def simulate(timestamps, prices, poc, vah, val_area, day_ids,
         openval = 0
         for k in range(legs):
             if leg_open[k] == 1:
-                openval += (price - entry) * position * TICK_CENTS
-                openval -= COMMISSION_CENTS
+                openval += (price - entry) * position * tick_cents
+                openval -= commission_cents
         eq = cash + openval
         if eq > peak:
             peak = eq
@@ -879,9 +1123,9 @@ def simulate(timestamps, prices, poc, vah, val_area, day_ids,
                 leg_open[k] = 0
                 leg_xt[k], leg_xp[k], leg_xr[k] = ft, fill, 4
                 ch = (fill - entry) * position
-                gross += ch * TICK_CENTS
-                commission += COMMISSION_CENTS
-                cash += ch * TICK_CENTS - COMMISSION_CENTS
+                gross += ch * tick_cents
+                commission += commission_cents
+                cash += ch * tick_cents - commission_cents
         if tc < MAX_TRADES:
             row = trades[tc]
             row[0], row[1], row[2] = entry_time, entry, position
@@ -902,8 +1146,15 @@ def simulate(timestamps, prices, poc, vah, val_area, day_ids,
 
 
 # --------------------------------------------------------------------- main
-def load_sessions(path, limit):
-    manifest = json.loads(path.read_text(encoding="utf-8"))
+def load_manifest(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_sessions(manifest_or_path, limit):
+    if isinstance(manifest_or_path, dict):
+        manifest = manifest_or_path
+    else:
+        manifest = load_manifest(Path(manifest_or_path))
     sel = [r for r in manifest["sessions"] if r["include_in_primary"]]
     if limit is not None:
         sel = sel[:limit]
@@ -920,12 +1171,24 @@ def analyze_prop_firm(
     dd_limit=PROP_DD_LIMIT_CENTS,
     target=PROP_TARGET_CENTS,
     cap_floor_at_zero=True,
+    mode="combine",
 ):
-    """Evaluate EOD trailing drawdown and prop-firm pass rate.
+    """Evaluate EOD trailing drawdown and prop-firm outcomes.
 
     days: list of (day_str, day_net_cents, intraday_dd_cents, min_eq_cents)
-    cap_floor_at_zero: True if the EOD trailing floor stops rising at $0 P&L
-                       once best EOD profit reaches dd_limit.
+
+    mode="combine" (Trading Combine / eval):
+      - MLL trails best EOD balance by dd_limit, locks at $0 once HWM ≥ dd_limit
+      - PASS if balance hits `target` ($3k) before touching MLL
+      - FAIL if MLL hit; OPEN if sample ends first
+
+    mode="xfa" (50K Express Funded Account):
+      - Same trailing MLL lock-at-$0 behavior (no Combine profit target)
+      - SURVIVE if MLL never hit through end of sample; FAIL if hit
+      - pass_rate = fraction of start days that SURVIVE (never blow up)
+
+    cap_floor_at_zero: floor = min(hwm - dd_limit, 0) so MLL never rises
+                       above the $0 starting balance (Topstep trailing MLL).
     """
     cum_pnl = 0
     best_eod = 0
@@ -945,30 +1208,49 @@ def analyze_prop_firm(
         max_eod_dd = max(max_eod_dd, best_eod - cum_pnl)
         curve.append((day, dnet, cum_pnl, best_eod, best_eod - intraday_low))
 
+    def mll_floor(hwm):
+        if cap_floor_at_zero:
+            return min(hwm - dd_limit, 0)
+        return hwm - dd_limit
+
     def run_eval(start_idx):
         bal, hwm = 0, 0
         for step, (_, dnet, _, min_eq) in enumerate(days[start_idx:], 1):
-            floor = min(hwm - dd_limit, 0) if cap_floor_at_zero else (hwm - dd_limit)
+            floor = mll_floor(hwm)
             if bal + min_eq <= floor:
                 return "FAIL", step
             bal += dnet
             if bal <= floor:
                 return "FAIL", step
-            if bal >= target:
-                return "PASS", step
             hwm = max(hwm, bal)
+            if mode == "combine" and bal >= target:
+                return "PASS", step
+        if mode == "xfa":
+            return "SURVIVE", len(days) - start_idx
         return "OPEN", len(days) - start_idx
 
-    d1_status, d1_days = run_eval(0) if days else ("OPEN", 0)
-    passes = fails = 0
+    if not days:
+        return {
+            "max_daily_dd": 0, "worst_day": 0, "max_eod_dd": 0,
+            "eval_d1": "OPEN(0d)", "pass_rate": None, "curve": [],
+        }
+
+    d1_status, d1_days = run_eval(0)
+    good = bad = 0
     for idx in range(len(days)):
         st, _ = run_eval(idx)
-        if st == "PASS":
-            passes += 1
-        elif st == "FAIL":
-            fails += 1
-    resolved = passes + fails
-    pass_rate = round(passes / resolved, 3) if resolved > 0 else None
+        if mode == "combine":
+            if st == "PASS":
+                good += 1
+            elif st == "FAIL":
+                bad += 1
+        else:  # xfa
+            if st == "SURVIVE":
+                good += 1
+            elif st == "FAIL":
+                bad += 1
+    resolved = good + bad
+    pass_rate = round(good / resolved, 3) if resolved > 0 else None
 
     return {
         "max_daily_dd": round(max_daily_dd / 100, 2),
@@ -980,7 +1262,11 @@ def analyze_prop_firm(
     }
 
 
-def select_variants(family: str | None, only: list[str] | None):
+def select_variants(
+    family: str | None,
+    only: list[str] | None,
+    instrument: str = "mnq",
+):
     catalog = {
         "legacy": LEGACY_VARIANTS,
         "static_tp1": STATIC_TP1_VARIANTS,
@@ -989,7 +1275,15 @@ def select_variants(family: str | None, only: list[str] | None):
         "scale_out": SCALE_OUT_VARIANTS,
         "vwap_filter": VWAP_FILTER_VARIANTS,
         "runner_pull": RUNNER_PULL_VARIANTS,
+        "runner_push": RUNNER_PUSH_VARIANTS,
         "be_poc": BE_POC_VARIANTS,
+        "be_push": BE_PUSH_VARIANTS,
+        "champion": CHAMPION_VARIANTS,
+        "champion_nofri": CHAMPION_NOFRI_VARIANTS,
+        "atr5": ATR5_VARIANTS,
+        "live_champion": live_champion_variants(instrument),
+        "mes_stops": mes_stop_variants(),
+        "mes_push": mes_push_variants(),
         "tp_study": (
             STATIC_TP1_VARIANTS + ATR_TP1_VARIANTS[1:] + THREE_LOT_VARIANTS[1:]
             + SCALE_OUT_VARIANTS[1:]
@@ -1002,7 +1296,12 @@ def select_variants(family: str | None, only: list[str] | None):
             + SCALE_OUT_VARIANTS[1:]
             + VWAP_FILTER_VARIANTS[1:]
             + RUNNER_PULL_VARIANTS[1:]
+            + RUNNER_PUSH_VARIANTS[1:]
             + BE_POC_VARIANTS[1:]
+            + BE_PUSH_VARIANTS[1:]
+            + CHAMPION_NOFRI_VARIANTS
+            + ATR5_VARIANTS
+            + live_champion_variants(instrument)
         ),
     }
     # De-dupe by name, first wins (keeps control once in tp_study).
@@ -1071,10 +1370,18 @@ def main():
         "--family",
         choices=(
             "legacy", "static_tp1", "atr_tp1", "three_lot", "scale_out",
-            "vwap_filter", "runner_pull", "be_poc", "tp_study", "all",
+            "vwap_filter", "runner_pull", "runner_push", "be_poc",
+            "be_push", "champion", "champion_nofri", "atr5",
+            "live_champion", "mes_stops", "mes_push", "tp_study", "all",
         ),
         default="legacy",
         help="variant family (default: legacy)",
+    )
+    ap.add_argument(
+        "--instrument",
+        choices=("mnq", "mes", "auto"),
+        default="auto",
+        help="tick value + champion geometry (auto = manifest/instrument)",
     )
     ap.add_argument(
         "--fill",
@@ -1082,19 +1389,38 @@ def main():
         default="both",
         help="which fill models to run",
     )
+    ap.add_argument(
+        "--prop",
+        choices=("combine", "xfa"),
+        default="combine",
+        help="prop eval: combine=$3k target+$2k trailing MLL; "
+             "xfa=$2k trailing MLL lock@0, no profit target (survive)",
+    )
     args = ap.parse_args()
 
-    sel = load_sessions(args.sessions / "manifest.json", args.limit)
+    manifest = load_manifest(args.sessions / "manifest.json")
+    sel = load_sessions(manifest, args.limit)
     if not sel:
         raise SystemExit("No primary sessions found.")
     args.out.mkdir(parents=True, exist_ok=True)
+
+    if args.instrument == "auto":
+        instrument = str(manifest.get("instrument") or "mnq").lower()
+    else:
+        instrument = args.instrument
+    inst = get_instrument(instrument)
+    champ = champion_params(instrument)
+    tick_cents = int(manifest.get("tick_cents") or champ["tick_cents"])
+    hist_base = int(manifest.get("base") or inst["default_base"])
+    hist_size = int(manifest.get("size") or inst["default_size"])
+    tp1_min_default = int(champ["tp1_min_ticks"]) if instrument == "mes" else TP1_MIN_TICKS
 
     print("value-area self-test...", flush=True)
     if tuple(self_test()) != (3, 7):
         raise SystemExit(f"self-test failed: {self_test()}")
     print("self-test passed\n", flush=True)
 
-    variants = select_variants(args.family, args.only)
+    variants = select_variants(args.family, args.only, instrument=instrument)
     fill_models = FILL_MODELS
     if args.fill == "touch":
         fill_models = ((0, "touch"),)
@@ -1102,10 +1428,13 @@ def main():
         fill_models = ((1, "trade_through"),)
 
     need_atr = any(v.atr_mult > 0 for v in variants)
+    need_lookback = any(getattr(v, "atr_lookback_days", 0) > 0 for v in variants)
     need_vwap = any(v.vwap_sigma > 0 for v in variants)
     print(
-        f"family={args.family} variants={len(variants)} "
-        f"sessions={len(sel)} atr={need_atr} vwap={need_vwap}",
+        f"instrument={instrument} tick_cents={tick_cents} "
+        f"hist={hist_base}+{hist_size} family={args.family} "
+        f"variants={len(variants)} sessions={len(sel)} atr={need_atr} "
+        f"lookback={need_lookback} vwap={need_vwap} prop={args.prop}",
         flush=True,
     )
 
@@ -1114,13 +1443,22 @@ def main():
         for _, fill in fill_models:
             buckets[f"{v.name}|{fill}"] = empty_bucket()
 
+    atr_history = []  # completed session mean ATR ticks (RTH trading days)
     started = time.perf_counter()
     for si, s in enumerate(sel, 1):
         day = s["date_eastern"]
         data = np.load(args.sessions / s["file"])
         prices = np.ascontiguousarray(data["last"], dtype=np.int32)
-        if int(prices.min()) < BASE or int(prices.max()) >= BASE + SIZE:
-            raise SystemExit(f"{day}: price out of range")
+        lo_px, hi_px = int(prices.min()), int(prices.max())
+        # Prefer manifest window; else fit this session with pad.
+        base, size = hist_base, hist_size
+        if lo_px < base or hi_px >= base + size:
+            from instruments import price_window as _pw
+            base, size = _pw(lo_px, hi_px)
+            print(
+                f"[{si}/{len(sel)}] {day}  resize hist -> {base}+{size}",
+                flush=True,
+            )
         stamps = np.ascontiguousarray(data["ts_100ns"], dtype=np.int64)
         sizes = np.ascontiguousarray(data["volume"], dtype=np.int64)
         day_ids = np.fromiter(
@@ -1131,12 +1469,27 @@ def main():
         ee = timestamp_100ns(datetime.combine(date, ENTRY_END, tzinfo=EASTERN))
         fl = timestamp_100ns(datetime.combine(date, RTH_END, tzinfo=EASTERN))
 
-        poc, vah, val = rth_profile_for_session(prices, sizes, stamps)
-        atr = (
+        try:
+            poc, vah, val = rth_profile_for_session(
+                prices, sizes, stamps, base=base, size=size
+            )
+        except ValueError as exc:
+            print(f"[{si}/{len(sel)}] {day}  skip ({exc})", flush=True)
+            continue
+
+        need_intraday_atr = any(
+            v.atr_mult > 0 and int(getattr(v, "atr_lookback_days", 0) or 0) <= 0
+            for v in variants
+        )
+        day_atr = session_mean_atr_ticks(prices, stamps) if (
+            need_lookback or need_intraday_atr
+        ) else 0
+        atr_intraday = (
             atr_15m_ticks(prices, stamps)
-            if need_atr
+            if need_intraday_atr
             else np.zeros(len(prices), dtype=np.int32)
         )
+
         # Cache VWAP masks by (sigma, persist) so variants share work.
         vwap_cache = {}
 
@@ -1150,9 +1503,34 @@ def main():
                         prices, sizes, stamps,
                         sigma=key[0], persist_secs=key[1],
                     )
-                entry_ok = vwap_cache[key]
+                entry_ok = vwap_cache[key].copy()
             else:
                 entry_ok = np.ones(len(prices), dtype=np.int8)
+            if getattr(v, "no_friday", False) and date.weekday() == 4:
+                entry_ok[:] = 0
+
+            lookback_n = int(getattr(v, "atr_lookback_days", 0) or 0)
+            if v.atr_mult > 0 and lookback_n > 0:
+                if len(atr_history) < lookback_n:
+                    entry_ok[:] = 0
+                    atr = np.zeros(len(prices), dtype=np.int32)
+                else:
+                    look = int(round(float(np.mean(atr_history[-lookback_n:]))))
+                    atr = np.full(len(prices), look, dtype=np.int32)
+            elif v.atr_mult > 0:
+                atr = atr_intraday
+            else:
+                atr = np.zeros(len(prices), dtype=np.int32)
+
+            tp1_max = int(getattr(v, "tp1_max_ticks", 0) or 0) or (
+                int(champ["tp1_max_ticks"]) if args.family == "live_champion"
+                else TP1_MAX_TICKS
+            )
+            tp1_min = (
+                int(champ["tp1_min_ticks"])
+                if args.family == "live_champion"
+                else tp1_min_default
+            )
             for model, fill in fill_models:
                 trades, summary = simulate(
                     stamps, prices, poc, vah, val, day_ids,
@@ -1160,12 +1538,13 @@ def main():
                     v.stop_ticks, v.lots, v.tp1_ticks,
                     v.use_poc_rung, v.use_opp_rung, v.runner_ticks,
                     v.min_poc_dist, v.move_be, v.trail_ticks,
-                    atr, float(v.atr_mult), TP1_MIN_TICKS, TP1_MAX_TICKS,
+                    atr, float(v.atr_mult), tp1_min, tp1_max,
                     int(v.tp2_ticks), 1 if v.tp2_at_poc else 0,
                     int(getattr(v, "tp1_lots", 1) or 1),
                     entry_ok,
                     int(getattr(v, "opp_pull_ticks", 0) or 0),
                     1 if getattr(v, "be_on_poc", False) else 0,
+                    int(tick_cents), int(COMMISSION_CENTS),
                 )
                 b = buckets[f"{v.name}|{fill}"]
                 dnet = 0
@@ -1182,6 +1561,8 @@ def main():
                 b["net"] += dnet
                 b["dd"] = max(b["dd"], int(summary[4]))
                 b["days"].append((day, dnet, int(summary[4]), int(summary[5])))
+        if day_atr > 0:
+            atr_history.append(day_atr)
         print(f"[{si}/{len(sel)}] {day}", flush=True)
 
     equity_rows = []
@@ -1189,7 +1570,7 @@ def main():
     for key, b in buckets.items():
         n = b["trades"]
         name, fill = key.split("|")
-        pf = analyze_prop_firm(b["days"])
+        pf = analyze_prop_firm(b["days"], mode=args.prop)
         for day, dnet, cum_pnl, best_eod, eod_dd in pf["curve"]:
             equity_rows.append(dict(
                 variant=name, fill=fill, date=day,

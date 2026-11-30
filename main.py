@@ -17,14 +17,20 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from zoneinfo import ZoneInfo
 
-from backtest_va import from_100ns, rth_profile_for_session
+from backtest_va import from_100ns
 from config import settings
+from cvd import CvdTracker
+from instruments import champion_params, lots_for_dollar_scale, price_window
 from live_log import LiveDiagLog
+from sweep import rth_profile_for_session as sweep_rth_profile
+from sweep import timestamp_100ns
+from live_tick_store import LiveTickStore, load_ticks, tick_coverage
 from topstep_live import (
     DevelopingValueArea,
     TopstepMarketHub,
     price_to_ticks,
     seed_value_area_from_bars,
+    seed_value_area_from_ticks,
     ticks_to_price,
     trade_from_payload,
 )
@@ -46,14 +52,30 @@ TOPSTEP_ENABLE_ORDERS = settings.topstep_enable_orders
 
 EASTERN = ZoneInfo("America/New_York")
 
-# K_two_lot_60 parameters (TP1 = 40 points)
-STOP_TICKS = settings.stop_ticks          # 60 points
+# Champion geometry — mutated by apply_instrument_profile() / size scale
+INSTRUMENT = "mnq"
+ENABLED_INSTRUMENTS: set[str] = {"mnq"}
+SIZE_SCALE = 2  # slider 1–4; dollars depend on instrument ladder
+BASE_LOTS = 2
+BASE_RISK_DOLLARS = 120.0
+STOP_RISK_DOLLARS = 240.0
+TARGET_RISK_DOLLARS = 240.0
+RISK_STEPS_DOLLARS: list[float] = [120.0, 240.0, 480.0, 720.0]
+STOP_TICKS = 240
 LOTS = settings.lots
-TP1_TICKS = settings.tp1_ticks            # 40 points
+TP1_LOTS = 1
+TP1_TICKS = 160
+MOVE_BE = True
+OPP_PULL_TICKS = -100
+NO_FRIDAY = True
+ATR_MULT = 0.75
+ATR_LOOKBACK_DAYS = 5
+TP1_MIN_TICKS = 60
+TP1_MAX_TICKS = 400
 USE_POC_RUNG = False
 USE_OPP_RUNG = True
-RUNNER_TICKS = 0          # Runner goes to opposite VA edge
-MIN_POC_DIST = 120        # 30 points
+RUNNER_TICKS = 0
+MIN_POC_DIST = 120
 ENTRY_HOUR, ENTRY_MINUTE = 10, 15
 ENTRY_END = clock(15, 0)
 RTH_START = clock(9, 30)
@@ -63,11 +85,162 @@ TICK_CENTS = 50
 COMMISSION_CENTS = 50
 STOP_SLIP_TICKS = 1
 
+# CVD entry filters (off by default — enable from UI)
+CVD_SLOPE_FILTER = False
+CVD_DIV_FILTER = False
+CVD_SLOPE_SECS = 300  # 5-minute slope (research default)
+CVD_DIV_SECS = 300
+
 SESSIONS_DIR = Path("output/sessions")
+DATASETS_DIR = Path("output/datasets")
+ATR_HISTORY_PATH = Path("output/live/atr_daily.json")
+ATR_MANUAL_PATH = Path("output/live/atr_manual.json")
+ATR_SEED_DIR = Path("output/diag_regime")
 REPLAY_SPEEDS = {"10": 10.0, "50": 50.0, "max": None}
 BROKER_SYNC_INTERVAL_SEC = 5.0
 SESSION_HEALTH_INTERVAL_SEC = 20.0
 SESSION_RECLAIM_COOLDOWN_SEC = 15.0
+
+
+def _apply_size_scale(scale: int) -> None:
+    """Map slider 1–4 onto the active instrument's dollar ladder → lots."""
+    global SIZE_SCALE, LOTS, TP1_LOTS, BASE_LOTS
+    global BASE_RISK_DOLLARS, STOP_RISK_DOLLARS, TARGET_RISK_DOLLARS
+    global RISK_STEPS_DOLLARS
+    scale = max(1, min(4, int(scale)))
+    sizing = lots_for_dollar_scale(
+        INSTRUMENT, scale, stop_pts=STOP_TICKS / 4.0
+    )
+    SIZE_SCALE = scale
+    LOTS = int(sizing["lots"])
+    TP1_LOTS = int(sizing["tp1_lots"])
+    base_sizing = lots_for_dollar_scale(
+        INSTRUMENT, 1, stop_pts=STOP_TICKS / 4.0
+    )
+    BASE_LOTS = int(base_sizing["lots"])
+    BASE_RISK_DOLLARS = float(sizing["base_risk_dollars"])
+    TARGET_RISK_DOLLARS = float(sizing["target_risk_dollars"])
+    STOP_RISK_DOLLARS = float(sizing["stop_risk_dollars"])
+    RISK_STEPS_DOLLARS = [float(x) for x in sizing["risk_steps_dollars"]]
+
+
+def apply_instrument_profile(
+    instrument: str,
+    *,
+    enabled: Optional[list[str]] = None,
+    size_scale: Optional[int] = None,
+) -> dict:
+    """Load dollar-matched champion rules for MNQ or MES into module globals."""
+    global INSTRUMENT, STOP_TICKS, TP1_TICKS, MOVE_BE, OPP_PULL_TICKS
+    global NO_FRIDAY, ATR_MULT, ATR_LOOKBACK_DAYS, TP1_MIN_TICKS, TP1_MAX_TICKS
+    global MIN_POC_DIST, TICK_CENTS, TOPSTEP_SYMBOL_SEARCH, ENABLED_INSTRUMENTS
+
+    key = (instrument or "mnq").strip().lower()
+    if key not in ("mnq", "mes"):
+        raise KeyError(f"Unknown instrument {instrument!r}")
+    if enabled is not None:
+        en = {e.strip().lower() for e in enabled if e}
+        en = {e for e in en if e in ("mnq", "mes")}
+        if not en:
+            raise ValueError("At least one of MNQ/MES must be enabled")
+        ENABLED_INSTRUMENTS = en
+    elif key not in ENABLED_INSTRUMENTS:
+        # Active switch without an explicit enable list → exclusive to that symbol
+        ENABLED_INSTRUMENTS = {key}
+    if key not in ENABLED_INSTRUMENTS:
+        raise ValueError(
+            f"{key.upper()} is not enabled; enable it or pick an enabled instrument"
+        )
+
+    p = champion_params(key)
+    INSTRUMENT = key
+    STOP_TICKS = int(p["stop_ticks"])
+    TP1_TICKS = int(p["tp1_ticks"])
+    MOVE_BE = bool(p["move_be"])
+    OPP_PULL_TICKS = int(p["opp_pull_ticks"])
+    NO_FRIDAY = bool(p["no_friday"])
+    ATR_MULT = float(p["atr_mult"])
+    ATR_LOOKBACK_DAYS = int(p["atr_lookback_days"])
+    TP1_MIN_TICKS = int(p["tp1_min_ticks"])
+    TP1_MAX_TICKS = int(p["tp1_max_ticks"])
+    MIN_POC_DIST = int(p["min_poc_dist"])
+    TICK_CENTS = int(p["tick_cents"])
+    if size_scale is not None:
+        _apply_size_scale(size_scale)
+    else:
+        _apply_size_scale(SIZE_SCALE)
+    # Only override symbol search when not pinned to a specific contract id
+    if not TOPSTEP_CONTRACT_ID:
+        TOPSTEP_SYMBOL_SEARCH = p["symbol_search"]
+    return instrument_status()
+
+
+def instrument_status() -> dict:
+    runner_lots = max(0, LOTS - TP1_LOTS)
+    stop_pts = STOP_TICKS / 4.0
+    push_pts = abs(OPP_PULL_TICKS) / 4.0
+    point_value = TICK_CENTS * 4 / 100.0
+    push_label = (
+        "no runner push"
+        if OPP_PULL_TICKS == 0
+        else f"runner +{push_pts:g}pt beyond opp VA"
+    )
+    parts = [
+        f"ATR{ATR_LOOKBACK_DAYS}×{ATR_MULT:g}",
+        "BE@TP1" if MOVE_BE else "no BE",
+        push_label,
+        "no Friday" if NO_FRIDAY else "Fridays on",
+    ]
+    strategy_name = (
+        f"{INSTRUMENT.upper()} · {' · '.join(parts)}"
+    )
+    return {
+        "instrument": INSTRUMENT,
+        "enabled": sorted(ENABLED_INSTRUMENTS),
+        "both_enabled": ENABLED_INSTRUMENTS >= {"mnq", "mes"},
+        "symbol_search": TOPSTEP_SYMBOL_SEARCH,
+        "strategy_name": strategy_name,
+        "strategy_rules": {
+            "setup": "Value-area: arm on POC cross, enter VAH short / VAL long; disarm if price leaves VA without a fill (no reclaim retest)",
+            "tp1": (
+                f"{ATR_MULT:g} × mean prior {ATR_LOOKBACK_DAYS}d "
+                f"ATR(14) on 15m RTH"
+            ),
+            "runner": push_label,
+            "stop": f"{stop_pts:g} pt (${stop_pts * point_value:.0f}/lot)",
+            "breakeven": "Move stop to entry after TP1" if MOVE_BE else "Off",
+            "friday": "No new entries" if NO_FRIDAY else "Allowed",
+            "session": "Entries 10:15–15:00 ET · flatten by 16:00 ET",
+        },
+        "stop_ticks": STOP_TICKS,
+        "stop_pts": stop_pts,
+        "tp1_fallback_pts": TP1_TICKS / 4.0,
+        "opp_pull_ticks": OPP_PULL_TICKS,
+        "push_pts": push_pts,
+        "min_poc_pts": MIN_POC_DIST / 4.0,
+        "tick_cents": TICK_CENTS,
+        "tick_value": TICK_CENTS / 100.0,
+        "point_value": point_value,
+        "move_be": MOVE_BE,
+        "no_friday": NO_FRIDAY,
+        "atr_mult": ATR_MULT,
+        "atr_lookback_days": ATR_LOOKBACK_DAYS,
+        "tp1_min_pts": TP1_MIN_TICKS / 4.0,
+        "tp1_max_pts": TP1_MAX_TICKS / 4.0,
+        "size_scale": SIZE_SCALE,
+        "base_risk_dollars": BASE_RISK_DOLLARS,
+        "target_risk_dollars": TARGET_RISK_DOLLARS,
+        "stop_risk_dollars": STOP_RISK_DOLLARS,
+        "risk_steps_dollars": list(RISK_STEPS_DOLLARS),
+        "base_lots": BASE_LOTS,
+        "lots": LOTS,
+        "tp1_lots": TP1_LOTS,
+        "runner_lots": runner_lots,
+    }
+
+
+# Apply env/default instrument at import
+apply_instrument_profile(getattr(settings, "instrument", "mnq") or "mnq")
 
 
 # ============================================================================
@@ -80,6 +253,25 @@ class TopstepAuthError(RuntimeError):
 
 class RunnerTPRequest(BaseModel):
     price: float
+
+
+class AtrLookbackRequest(BaseModel):
+    """Manual 5-day mean ATR in points (ATR(14) on 15m RTH). null clears."""
+    atr_pts: Optional[float] = None
+
+
+class CvdFilterRequest(BaseModel):
+    """Toggle CVD slope / divergence entry filters (5m default lookbacks)."""
+    slope_filter: Optional[bool] = None
+    div_filter: Optional[bool] = None
+    slope_secs: Optional[int] = None
+    div_secs: Optional[int] = None
+
+
+class InstrumentRequest(BaseModel):
+    instrument: str  # mnq | mes — active geometry / contract
+    enabled: Optional[list[str]] = None  # subset of mnq, mes
+    size_scale: Optional[int] = None  # 1–4× base 2-lot risk
 
 
 class State(Enum):
@@ -103,6 +295,7 @@ class Leg:
     target: int = 0
     stop: int = 0
     kind: str = ""  # "tp1", "opp"
+    qty: int = 1  # contracts on this leg (scales with SIZE_SCALE)
     filled_price: Optional[int] = None
     filled_time: Optional[datetime] = None
 
@@ -157,6 +350,7 @@ class KTwoLot60Engine:
         self.session_date: Optional[str] = None
         self.entry_window_open = False
         self.rth_active = False
+        self.friday_blocked = False
 
         # Statistics
         self.daily_trades: list[TradeSummary] = []
@@ -167,6 +361,23 @@ class KTwoLot60Engine:
         # Live mode clears this until today's VA has been seeded from history
         self.entries_enabled = True
 
+        # Champion extras: ATR lookback TP1, BE, runner push
+        self._entry_tp1_ticks: Optional[int] = None
+        self.cvd = CvdTracker()
+        self._cvd_bid: Optional[int] = None
+        self._cvd_ask: Optional[int] = None
+        self._manual_atr_pts: Optional[float] = None
+        self._atr_history: list[dict] = []
+        self._atr_bar_key: Optional[tuple] = None
+        self._atr_bar: Optional[list[int]] = None  # [high, low, close]
+        self._atr_trs: list[float] = []
+        self._atr_wilder: Optional[float] = None
+        self._atr_prev_close: Optional[int] = None
+        self._atr_samples_today: list[int] = []
+        self._atr_sample_date: Optional[str] = None
+        self._load_atr_history()
+        self._load_manual_atr()
+
     def _px(self, ticks: Optional[int]) -> Optional[float]:
         return None if ticks is None else ticks / 4.0
 
@@ -174,13 +385,38 @@ class KTwoLot60Engine:
         """Update value area profile from external source."""
         self.profile = Profile(poc=poc, vah=vah, val=val, timestamp=ts)
 
-    def on_tick(self, price: int, ts: datetime, is_rth: bool) -> list[dict]:
+    def set_bbo(self, bid_ticks: Optional[int], ask_ticks: Optional[int]) -> None:
+        """Cache Topstep best bid/ask for Lee-Ready CVD classification."""
+        if bid_ticks is not None and bid_ticks > 0:
+            self._cvd_bid = int(bid_ticks)
+            self.cvd.set_bbo(self._cvd_bid, None)
+        if ask_ticks is not None and ask_ticks > 0:
+            self._cvd_ask = int(ask_ticks)
+            self.cvd.set_bbo(None, self._cvd_ask)
+
+    def on_tick(
+        self,
+        price: int,
+        ts: datetime,
+        is_rth: bool,
+        *,
+        volume: int = 1,
+    ) -> list[dict]:
         """Process a single tick. Returns list of actions to execute."""
         actions = []
         self.mark_price = price
 
         # Update session timing
         self._update_session_state(ts, is_rth)
+        self._update_atr_bars(price, ts, is_rth)
+        if is_rth and volume > 0:
+            self.cvd.add(
+                price,
+                int(volume),
+                timestamp_100ns(ts),
+                bid_ticks=self._cvd_bid,
+                ask_ticks=self._cvd_ask,
+            )
 
         if not is_rth:
             # Force close any position at RTH end
@@ -211,14 +447,42 @@ class KTwoLot60Engine:
             if not self.entries_enabled:
                 # Only note when a trigger cross actually happens
                 self._check_entry(price, ts, log_only_block="entries_disabled")
+            elif self.friday_blocked:
+                self._check_entry(price, ts, log_only_block="friday_blocked")
             elif not self.entry_window_open:
                 self._check_entry(
                     price, ts, log_only_block="outside_entry_window"
                 )
+            elif self._effective_tp1_ticks() is None:
+                self._check_entry(price, ts, log_only_block="atr_not_warm")
             else:
                 entry_action = self._check_entry(price, ts)
                 if entry_action:
                     actions.append(entry_action)
+
+        # Stale outside-VA: left through VAL/VAH without filling → disarm.
+        # Reclaim→retest is skipped; next arm requires a fresh POC cross.
+        if not self.position and self.profile.vah and self.profile.val:
+            if self.state == State.ARMED_LONG and price <= self.profile.val:
+                if self.diag:
+                    self.diag.state_change(
+                        State.FLAT.value,
+                        ts=ts,
+                        price=self._px(price),
+                        reason="stale_outside_val",
+                        val=self._px(self.profile.val),
+                    )
+                self.state = State.FLAT
+            elif self.state == State.ARMED_SHORT and price >= self.profile.vah:
+                if self.diag:
+                    self.diag.state_change(
+                        State.FLAT.value,
+                        ts=ts,
+                        price=self._px(price),
+                        reason="stale_outside_vah",
+                        vah=self._px(self.profile.vah),
+                    )
+                self.state = State.FLAT
 
         self.prev_price = price
         self._mark_equity(self._unrealized_cents())
@@ -226,6 +490,7 @@ class KTwoLot60Engine:
 
     def _update_session_state(self, ts: datetime, is_rth: bool):
         """Update entry window and RTH state."""
+        was_rth = self.rth_active
         self.rth_active = is_rth
 
         ts_et = ts.astimezone(EASTERN)
@@ -233,26 +498,278 @@ class KTwoLot60Engine:
         date = ts_et.date().isoformat()
 
         if date != self.session_date:
+            if self.session_date:
+                self._finalize_day_atr(self.session_date)
             self.session_date = date
             self.daily_trades = []
             self.daily_realized_cents = 0
             self.equity_peak_cents = 0
             self.max_drawdown_cents = 0
             self.total_commission_cents = 0
+            self._reset_atr_intraday(date)
+            self.cvd.reset()
             if not self.position:
                 self.state = State.FLAT
                 self.origin = 0
                 self.prev_price = None
                 self.mark_price = None
 
+        # Persist today's ATR once RTH ends (bot may stop before midnight)
+        if was_rth and not is_rth and self.session_date:
+            self._finalize_day_atr(self.session_date)
+
         entry_start = clock(ENTRY_HOUR, ENTRY_MINUTE)
-        self.entry_window_open = entry_start <= t < ENTRY_END
+        self.friday_blocked = NO_FRIDAY and ts_et.weekday() == 4
+        self.entry_window_open = (
+            entry_start <= t < ENTRY_END and not self.friday_blocked
+        )
         if self.diag:
             self.diag.entry_window(
                 self.entry_window_open,
                 ts=ts,
                 time_et=t.isoformat(timespec="seconds"),
+                friday_blocked=self.friday_blocked,
             )
+
+    def _load_atr_history(self):
+        """Seed prior-day ATR ticks from diag CSVs + live persistence."""
+        by_date: dict[str, int] = {}
+        if ATR_SEED_DIR.exists():
+            for path in sorted(ATR_SEED_DIR.glob("atr_tick_*.csv")):
+                try:
+                    text = path.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                lines = text.strip().splitlines()
+                if len(lines) < 2:
+                    continue
+                header = [h.strip() for h in lines[0].split(",")]
+                try:
+                    day_i = header.index("day")
+                    atr_i = header.index("atr_mean_pts")
+                except ValueError:
+                    continue
+                for line in lines[1:]:
+                    parts = line.split(",")
+                    if len(parts) <= max(day_i, atr_i):
+                        continue
+                    day = parts[day_i].strip()
+                    try:
+                        pts = float(parts[atr_i])
+                    except ValueError:
+                        continue
+                    by_date[day] = int(round(pts * 4.0))
+        if ATR_HISTORY_PATH.exists():
+            try:
+                raw = json.loads(ATR_HISTORY_PATH.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    for row in raw:
+                        day = str(row.get("date") or "")
+                        ticks = row.get("atr_ticks")
+                        if day and ticks is not None:
+                            by_date[day] = int(ticks)
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                pass
+        self._atr_history = [
+            {"date": d, "atr_ticks": by_date[d]} for d in sorted(by_date)
+        ]
+
+    def _save_atr_history(self):
+        ATR_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        ATR_HISTORY_PATH.write_text(
+            json.dumps(self._atr_history, indent=2),
+            encoding="utf-8",
+        )
+
+    def _reset_atr_intraday(self, date: str):
+        self._atr_bar_key = None
+        self._atr_bar = None
+        self._atr_trs = []
+        self._atr_wilder = None
+        self._atr_prev_close = None
+        self._atr_samples_today = []
+        self._atr_sample_date = date
+
+    def _finalize_day_atr(self, date: str):
+        """Append today's mean warm ATR once the session is done."""
+        if not self._atr_samples_today:
+            return
+        if any(row["date"] == date for row in self._atr_history):
+            return
+        mean_ticks = int(
+            round(float(np.mean(np.asarray(self._atr_samples_today))))
+        )
+        if mean_ticks <= 0:
+            return
+        self._atr_history.append({"date": date, "atr_ticks": mean_ticks})
+        self._save_atr_history()
+        if self.diag:
+            self.diag.info(
+                "atr_day_finalized",
+                date=date,
+                atr_ticks=mean_ticks,
+                atr_pts=mean_ticks / 4.0,
+                samples=len(self._atr_samples_today),
+            )
+
+    def _close_atr_bar(self):
+        """Complete the current 15m bar and update Wilder ATR samples."""
+        if not self._atr_bar:
+            return
+        h, l, c = self._atr_bar
+        if self._atr_prev_close is None:
+            tr = float(h - l)
+        else:
+            pc = self._atr_prev_close
+            tr = float(max(h - l, abs(h - pc), abs(l - pc)))
+        self._atr_trs.append(tr)
+        length = 14
+        if len(self._atr_trs) < length:
+            atr_val = 0
+        elif len(self._atr_trs) == length:
+            self._atr_wilder = sum(self._atr_trs) / float(length)
+            atr_val = int(round(self._atr_wilder))
+        else:
+            self._atr_wilder = (
+                self._atr_wilder * (length - 1) + tr
+            ) / float(length)
+            atr_val = int(round(self._atr_wilder))
+        self._atr_prev_close = c
+        if atr_val > 0:
+            self._atr_samples_today.append(atr_val)
+
+    def _update_atr_bars(self, price: int, ts: datetime, is_rth: bool):
+        """Accumulate RTH 15m bars for the next day's ATR lookback."""
+        if ATR_MULT <= 0 or ATR_LOOKBACK_DAYS <= 0:
+            return
+        ts_et = ts.astimezone(EASTERN)
+        date = ts_et.date().isoformat()
+        if self._atr_sample_date != date:
+            self._reset_atr_intraday(date)
+        if not is_rth:
+            if self._atr_bar is not None:
+                self._close_atr_bar()
+                self._atr_bar = None
+                self._atr_bar_key = None
+            return
+        minutes = ts_et.hour * 60 + ts_et.minute
+        floored = (minutes // 15) * 15
+        key = (date, floored)
+        if key != self._atr_bar_key:
+            if self._atr_bar is not None:
+                self._close_atr_bar()
+            self._atr_bar_key = key
+            self._atr_bar = [price, price, price]
+        else:
+            bar = self._atr_bar
+            if price > bar[0]:
+                bar[0] = price
+            if price < bar[1]:
+                bar[1] = price
+            bar[2] = price
+
+    def _load_manual_atr(self):
+        if not ATR_MANUAL_PATH.exists():
+            return
+        try:
+            raw = json.loads(ATR_MANUAL_PATH.read_text(encoding="utf-8"))
+            pts = raw.get("atr_pts")
+            if pts is None:
+                self._manual_atr_pts = None
+            else:
+                self._manual_atr_pts = float(pts)
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            pass
+
+    def _save_manual_atr(self):
+        ATR_MANUAL_PATH.parent.mkdir(parents=True, exist_ok=True)
+        ATR_MANUAL_PATH.write_text(
+            json.dumps({"atr_pts": self._manual_atr_pts}, indent=2),
+            encoding="utf-8",
+        )
+
+    def set_manual_atr_pts(self, atr_pts: Optional[float]) -> dict:
+        """Set/clear manual 5-day mean ATR in points (ATR(14) on 15m RTH)."""
+        if atr_pts is None:
+            self._manual_atr_pts = None
+        else:
+            pts = float(atr_pts)
+            if pts <= 0:
+                raise ValueError("atr_pts must be > 0")
+            self._manual_atr_pts = pts
+        self._save_manual_atr()
+        tp1 = self._effective_tp1_ticks()
+        return {
+            "atr_pts": self._manual_atr_pts,
+            "tp1_ticks": tp1,
+            "tp1_pts": None if tp1 is None else tp1 / 4.0,
+            "source": self._atr_source(),
+        }
+
+    def _history_atr_ticks(self) -> Optional[int]:
+        """Mean of prior N session ATRs in ticks (ignores manual override)."""
+        if ATR_MULT <= 0 or ATR_LOOKBACK_DAYS <= 0:
+            return None
+        if len(self._atr_history) < ATR_LOOKBACK_DAYS:
+            return None
+        look = [
+            int(row["atr_ticks"])
+            for row in self._atr_history[-ATR_LOOKBACK_DAYS:]
+        ]
+        return int(round(float(np.mean(np.asarray(look)))))
+
+    def _lookback_atr_ticks(self) -> Optional[int]:
+        """ATR ticks used for TP1 sizing (manual override wins)."""
+        if self._manual_atr_pts is not None:
+            return int(round(float(self._manual_atr_pts) * 4.0))
+        return self._history_atr_ticks()
+
+    def _session_atr_ticks(self) -> Optional[int]:
+        """Developing Wilder ATR(14) on today's completed 15m RTH bars."""
+        if self._atr_wilder is None or self._atr_wilder <= 0:
+            return None
+        return int(round(float(self._atr_wilder)))
+
+    def _atr_source(self) -> str:
+        if self._manual_atr_pts is not None:
+            return "manual"
+        if ATR_MULT <= 0 or ATR_LOOKBACK_DAYS <= 0:
+            return "static"
+        if len(self._atr_history) >= ATR_LOOKBACK_DAYS:
+            return "history"
+        return "none"
+
+    def _effective_tp1_ticks(self) -> Optional[int]:
+        """TP1 ticks from ATR lookback / manual override, or static fallback."""
+        if ATR_MULT <= 0 or ATR_LOOKBACK_DAYS <= 0:
+            return TP1_TICKS
+        mean_atr = self._lookback_atr_ticks()
+        if mean_atr is None:
+            return None
+        raw = int(round(mean_atr * ATR_MULT))
+        if raw < TP1_MIN_TICKS:
+            raw = TP1_MIN_TICKS
+        if raw > TP1_MAX_TICKS:
+            raw = TP1_MAX_TICKS
+        return raw
+
+    def apply_breakeven_stops(self) -> bool:
+        """Move open-leg stops to entry if that improves them (BE@TP1)."""
+        pos = self.position
+        if not pos or not MOVE_BE:
+            return False
+        moved = False
+        entry = pos.entry_price
+        for leg in pos.legs:
+            if not leg.open:
+                continue
+            if (
+                (pos.direction == 1 and entry > leg.stop)
+                or (pos.direction == -1 and entry < leg.stop)
+            ):
+                leg.stop = entry
+                moved = True
+        return moved
 
     def _unrealized_cents(self) -> int:
         ref_price = (
@@ -266,7 +783,7 @@ class KTwoLot60Engine:
                 ch = (ref_price - self.position.entry_price) * (
                     self.position.direction
                 )
-                unrealized += ch * TICK_CENTS
+                unrealized += ch * TICK_CENTS * max(1, int(leg.qty))
         return unrealized
 
     def _mark_equity(self, unrealized_cents: int):
@@ -354,6 +871,8 @@ class KTwoLot60Engine:
                             poc=self._px(self.profile.poc),
                         )
                     return None
+                if not self._cvd_entry_ok(-1, ts, side="short"):
+                    return None
                 return self._enter_position(-1, price, ts, trigger)
 
         elif self.state == State.ARMED_LONG:
@@ -389,9 +908,47 @@ class KTwoLot60Engine:
                             poc=self._px(self.profile.poc),
                         )
                     return None
+                if not self._cvd_entry_ok(1, ts, side="long"):
+                    return None
                 return self._enter_position(1, price, ts, trigger)
 
         return None
+
+    def _cvd_entry_ok(self, direction: int, ts: datetime, *, side: str) -> bool:
+        """Apply optional CVD slope / divergence filters at the trigger print."""
+        ok, reason, snap = self.cvd.allows_entry(
+            direction,
+            require_slope=CVD_SLOPE_FILTER,
+            require_div=CVD_DIV_FILTER,
+            slope_secs=CVD_SLOPE_SECS,
+            div_secs=CVD_DIV_SECS,
+        )
+        if ok:
+            if self.diag and (CVD_SLOPE_FILTER or CVD_DIV_FILTER):
+                self.diag.info(
+                    "cvd_pass",
+                    ts=ts,
+                    side=side,
+                    reason=reason,
+                    slope=snap.slope,
+                    slope_aligned=snap.slope_aligned,
+                    swing_div=snap.swing_div,
+                    samples=snap.samples,
+                )
+            return True
+        if self.diag:
+            self.diag.near_miss(
+                reason,
+                ts=ts,
+                side=side,
+                slope=snap.slope,
+                slope_aligned=snap.slope_aligned,
+                swing_div=snap.swing_div,
+                samples=snap.samples,
+                slope_secs=CVD_SLOPE_SECS,
+                div_secs=CVD_DIV_SECS,
+            )
+        return False
 
     def _enter_position(
         self,
@@ -410,19 +967,35 @@ class KTwoLot60Engine:
 
         # Calculate targets and stops
         stop = price - direction * STOP_TICKS
+        tp1_ticks = self._effective_tp1_ticks()
+        if tp1_ticks is None:
+            tp1_ticks = TP1_TICKS
+        self._entry_tp1_ticks = tp1_ticks
 
-        # Leg 1: TP1 at 40 points
+        tp1_qty = max(1, int(TP1_LOTS))
+        runner_qty = max(0, int(LOTS) - tp1_qty)
+
+        # Leg 1: ATR-sized TP1 (champion) / static fallback
         self.position.legs[0].open = True
-        self.position.legs[0].target = price + direction * TP1_TICKS
+        self.position.legs[0].target = price + direction * tp1_ticks
         self.position.legs[0].stop = stop
         self.position.legs[0].kind = "tp1"
+        self.position.legs[0].qty = tp1_qty
 
-        # Leg 2: Opposite VA edge (or stop out)
+        # Leg 2: Opposite VA edge ± pull/push (skipped on 1-lot size)
         opp_target = self.profile.val if direction == -1 else self.profile.vah
-        self.position.legs[1].open = True
-        self.position.legs[1].target = opp_target
-        self.position.legs[1].stop = stop
-        self.position.legs[1].kind = "opp"
+        if OPP_PULL_TICKS != 0:
+            opp_target = opp_target - direction * OPP_PULL_TICKS
+        if runner_qty > 0:
+            self.position.legs[1].open = True
+            self.position.legs[1].target = opp_target
+            self.position.legs[1].stop = stop
+            self.position.legs[1].kind = "opp"
+            self.position.legs[1].qty = runner_qty
+        else:
+            self.position.legs[1].open = False
+            self.position.legs[1].qty = 0
+            self.position.legs[1].kind = "opp"
 
         self.total_commission_cents += LOTS * COMMISSION_CENTS
 
@@ -435,11 +1008,18 @@ class KTwoLot60Engine:
                 trigger=self._px(trigger_price),
                 stop=self._px(stop),
                 tp1=self._px(self.position.legs[0].target),
+                tp1_ticks=tp1_ticks,
+                tp1_pts=tp1_ticks / 4.0,
+                atr_source=self._atr_source(),
                 opp=self._px(opp_target),
+                opp_pull_ticks=OPP_PULL_TICKS,
                 poc=self._px(self.profile.poc),
                 vah=self._px(self.profile.vah),
                 val=self._px(self.profile.val),
                 qty=LOTS,
+                tp1_lots=tp1_qty,
+                runner_lots=runner_qty,
+                size_scale=SIZE_SCALE,
             )
             self.diag.state_change(
                 self.state.value,
@@ -452,17 +1032,24 @@ class KTwoLot60Engine:
             "direction": "short" if direction == -1 else "long",
             "price": price,
             "quantity": LOTS,
+            "size_scale": SIZE_SCALE,
             "legs": [
                 {
                     "target": self.position.legs[0].target,
                     "stop": stop,
                     "kind": "tp1",
+                    "qty": tp1_qty,
                 },
-                {
-                    "target": self.position.legs[1].target,
-                    "stop": stop,
-                    "kind": "opp",
-                },
+                *(
+                    [{
+                        "target": self.position.legs[1].target,
+                        "stop": stop,
+                        "kind": "opp",
+                        "qty": runner_qty,
+                    }]
+                    if runner_qty > 0
+                    else []
+                ),
             ],
             "timestamp": ts.isoformat(),
         }
@@ -472,9 +1059,10 @@ class KTwoLot60Engine:
         pos = self.position
         if not pos or pos.direction == 0:
             return None
+        tp1_ticks = self._entry_tp1_ticks or self._effective_tp1_ticks() or TP1_TICKS
         pos.entry_price = fill_ticks
         stop = fill_ticks - pos.direction * STOP_TICKS
-        pos.legs[0].target = fill_ticks + pos.direction * TP1_TICKS
+        pos.legs[0].target = fill_ticks + pos.direction * tp1_ticks
         pos.legs[0].stop = stop
         pos.legs[1].stop = stop
         return [
@@ -482,11 +1070,13 @@ class KTwoLot60Engine:
                 "target": pos.legs[0].target,
                 "stop": stop,
                 "kind": pos.legs[0].kind,
+                "qty": max(1, int(pos.legs[0].qty)),
             },
             {
                 "target": pos.legs[1].target,
                 "stop": stop,
                 "kind": pos.legs[1].kind,
+                "qty": max(1, int(pos.legs[1].qty)),
             },
         ]
 
@@ -526,16 +1116,18 @@ class KTwoLot60Engine:
                 fill = leg.stop + STOP_SLIP_TICKS
 
             if stop_hit:
+                qty = max(1, int(leg.qty))
                 leg.open = False
                 leg.filled_price = fill
                 leg.filled_time = ts
                 ch = (fill - pos.entry_price) * pos.direction
-                pos.gross_pnl_cents += ch * TICK_CENTS
+                pos.gross_pnl_cents += ch * TICK_CENTS * qty
                 actions.append({
                     "action": "exit",
                     "leg": i,
                     "kind": leg.kind,
                     "price": fill,
+                    "quantity": qty,
                     "reason": "stop",
                     "timestamp": ts.isoformat(),
                 })
@@ -546,6 +1138,7 @@ class KTwoLot60Engine:
                         reason="stop",
                         leg=i,
                         kind=leg.kind,
+                        qty=qty,
                         fill=self._px(fill),
                         entry=self._px(pos.entry_price),
                     )
@@ -561,16 +1154,18 @@ class KTwoLot60Engine:
                 fill = leg.target
 
             if target_hit:
+                qty = max(1, int(leg.qty))
                 leg.open = False
                 leg.filled_price = fill
                 leg.filled_time = ts
                 ch = (fill - pos.entry_price) * pos.direction
-                pos.gross_pnl_cents += ch * TICK_CENTS
+                pos.gross_pnl_cents += ch * TICK_CENTS * qty
                 actions.append({
                     "action": "exit",
                     "leg": i,
                     "kind": leg.kind,
                     "price": fill,
+                    "quantity": qty,
                     "reason": "target",
                     "timestamp": ts.isoformat(),
                 })
@@ -581,9 +1176,23 @@ class KTwoLot60Engine:
                         reason="target",
                         leg=i,
                         kind=leg.kind,
+                        qty=qty,
                         fill=self._px(fill),
                         entry=self._px(pos.entry_price),
                     )
+                # Champion: after TP1, move surviving stops to breakeven
+                if leg.kind == "tp1" and self.apply_breakeven_stops():
+                    actions.append({
+                        "action": "move_be",
+                        "price": pos.entry_price,
+                        "timestamp": ts.isoformat(),
+                    })
+                    if self.diag:
+                        self.diag.info(
+                            "move_be",
+                            ts=ts,
+                            entry=self._px(pos.entry_price),
+                        )
                 continue
 
             all_closed = False
@@ -612,16 +1221,18 @@ class KTwoLot60Engine:
 
         for i, leg in enumerate(pos.legs):
             if leg.open:
+                qty = max(1, int(leg.qty))
                 leg.open = False
                 leg.filled_price = fill
                 leg.filled_time = ts
                 ch = (fill - pos.entry_price) * pos.direction
-                pos.gross_pnl_cents += ch * TICK_CENTS
+                pos.gross_pnl_cents += ch * TICK_CENTS * qty
                 actions.append({
                     "action": "exit",
                     "leg": i,
                     "kind": leg.kind,
                     "price": fill,
+                    "quantity": qty,
                     "reason": reason,
                     "timestamp": ts.isoformat(),
                 })
@@ -632,6 +1243,7 @@ class KTwoLot60Engine:
                         reason=reason,
                         leg=i,
                         kind=leg.kind,
+                        qty=qty,
                         fill=self._px(fill),
                         entry=self._px(pos.entry_price),
                     )
@@ -646,7 +1258,7 @@ class KTwoLot60Engine:
     def _close_n_legs(
         self, n: int, reason: str, price: int, ts: datetime
     ) -> list[dict]:
-        """Close up to n open legs at mark (broker size reconciliation)."""
+        """Close up to n contracts at mark (broker size reconciliation)."""
         actions = []
         pos = self.position
         if not pos or n <= 0:
@@ -657,22 +1269,29 @@ class KTwoLot60Engine:
             if pos.direction == 1
             else price + STOP_SLIP_TICKS
         )
-        closed = 0
+        remaining = int(n)
         for i, leg in enumerate(pos.legs):
-            if closed >= n:
+            if remaining <= 0:
                 break
             if not leg.open:
                 continue
-            leg.open = False
-            leg.filled_price = fill
-            leg.filled_time = ts
+            leg_qty = max(1, int(leg.qty))
+            take = min(leg_qty, remaining)
             ch = (fill - pos.entry_price) * pos.direction
-            pos.gross_pnl_cents += ch * TICK_CENTS
+            pos.gross_pnl_cents += ch * TICK_CENTS * take
+            if take >= leg_qty:
+                leg.open = False
+                leg.filled_price = fill
+                leg.filled_time = ts
+                leg.qty = 0
+            else:
+                leg.qty = leg_qty - take
             actions.append({
                 "action": "exit",
                 "leg": i,
                 "kind": leg.kind,
                 "price": fill,
+                "quantity": take,
                 "reason": reason,
                 "timestamp": ts.isoformat(),
             })
@@ -683,10 +1302,11 @@ class KTwoLot60Engine:
                     reason=reason,
                     leg=i,
                     kind=leg.kind,
+                    qty=take,
                     fill=self._px(fill),
                     entry=self._px(pos.entry_price),
                 )
-            closed += 1
+            remaining -= take
 
         if not any(leg.open for leg in pos.legs):
             actions.extend(self._record_trade(ts))
@@ -698,9 +1318,15 @@ class KTwoLot60Engine:
         return actions
 
     def open_leg_count(self) -> int:
+        """Open contract count (sum of leg qty), used for broker sync."""
         if not self.position:
             return 0
-        return sum(1 for leg in self.position.legs if leg.open)
+        return sum(
+            max(1, int(leg.qty)) for leg in self.position.legs if leg.open
+        )
+
+    def remaining_stop_qty(self) -> int:
+        return self.open_leg_count()
 
     def _record_trade(self, ts: datetime) -> list[dict]:
         """Record completed trade to history."""
@@ -764,12 +1390,41 @@ class KTwoLot60Engine:
             )
 
         armed = self.state in (State.ARMED_SHORT, State.ARMED_LONG)
+        tp1_ticks = self._effective_tp1_ticks()
+        atr_ticks = self._lookback_atr_ticks()
+        hist_atr_ticks = self._history_atr_ticks()
+        session_atr_ticks = self._session_atr_ticks()
+        atr_warm = tp1_ticks is not None
+        armed_dir = (
+            -1 if self.state == State.ARMED_SHORT
+            else 1 if self.state == State.ARMED_LONG
+            else 0
+        )
+        cvd_snap = self.cvd.snapshot(
+            armed_dir, slope_secs=CVD_SLOPE_SECS, div_secs=CVD_DIV_SECS
+        )
+        cvd_ok = True
+        cvd_reason = "cvd_filters_off"
+        if CVD_SLOPE_FILTER or CVD_DIV_FILTER:
+            if armed_dir != 0:
+                cvd_ok, cvd_reason, cvd_snap = self.cvd.allows_entry(
+                    armed_dir,
+                    require_slope=CVD_SLOPE_FILTER,
+                    require_div=CVD_DIV_FILTER,
+                    slope_secs=CVD_SLOPE_SECS,
+                    div_secs=CVD_DIV_SECS,
+                )
+            else:
+                cvd_ok = cvd_snap.ready
+                cvd_reason = "cvd_ok" if cvd_ok else "cvd_not_ready"
         can_enter = bool(
             self.entries_enabled
             and self.entry_window_open
             and armed
             and not self.position
             and poc_dist_ok
+            and atr_warm
+            and cvd_ok
         )
 
         last_ticks = (
@@ -798,6 +1453,7 @@ class KTwoLot60Engine:
             "max_drawdown": self.max_drawdown_cents / 100.0,
             "entries_enabled": self.entries_enabled,
             "entry_window_open": self.entry_window_open,
+            "friday_blocked": self.friday_blocked,
             "rth_active": self.rth_active,
             "origin": self.origin,
             "armed": armed,
@@ -807,6 +1463,44 @@ class KTwoLot60Engine:
             "can_enter": can_enter,
             "daily_trades": len(self.daily_trades),
             "total_commission": self.total_commission_cents / 100.0,
+            "instrument": INSTRUMENT,
+            "champion": instrument_status(),
+            "cvd": {
+                "slope_filter": CVD_SLOPE_FILTER,
+                "div_filter": CVD_DIV_FILTER,
+                "slope_secs": CVD_SLOPE_SECS,
+                "div_secs": CVD_DIV_SECS,
+                "ready": cvd_snap.ready,
+                "samples": cvd_snap.samples,
+                "cvd": cvd_snap.cvd,
+                "slope": cvd_snap.slope,
+                "slope_aligned": cvd_snap.slope_aligned,
+                "swing_div": cvd_snap.swing_div,
+                "ok": cvd_ok,
+                "reason": cvd_reason,
+            },
+            "atr": {
+                "manual_pts": self._manual_atr_pts,
+                "lookback_pts": None if atr_ticks is None else atr_ticks / 4.0,
+                "lookback_ticks": atr_ticks,
+                "history_pts": (
+                    None if hist_atr_ticks is None else hist_atr_ticks / 4.0
+                ),
+                "session_pts": (
+                    None if session_atr_ticks is None
+                    else session_atr_ticks / 4.0
+                ),
+                "session_bars": len(self._atr_trs),
+                "tp1_ticks": tp1_ticks,
+                "tp1_pts": None if tp1_ticks is None else tp1_ticks / 4.0,
+                "tp1_dollars": (
+                    None if tp1_ticks is None
+                    else (tp1_ticks * TICK_CENTS) / 100.0
+                ),
+                "source": self._atr_source(),
+                "history_days": len(self._atr_history),
+                "warm": atr_warm,
+            },
             "profile": {
                 "poc": self.profile.poc / 4.0,
                 "vah": self.profile.vah / 4.0,
@@ -834,8 +1528,11 @@ class KTwoLot60Engine:
             "entry": pos.entry_price / 4.0,
             "tp1": tp1.target / 4.0 if tp1 and tp1.open else None,
             "tp1_open": bool(tp1 and tp1.open),
+            "tp1_lots": max(1, int(tp1.qty)) if tp1 and tp1.open else 0,
             "runner": opp.target / 4.0 if opp and opp.open else None,
             "runner_open": bool(opp and opp.open),
+            "runner_lots": max(1, int(opp.qty)) if opp and opp.open else 0,
+            "lots": self.open_leg_count(),
             "stop": stop,
             "stop_open": stop is not None,
         }
@@ -1125,20 +1822,27 @@ class TopstepClient:
         direction: str,
         legs: list[dict],
     ) -> dict:
-        """Place stop (2), TP1 limit (1), and runner limit (1) after entry."""
-        if len(legs) < 2:
-            raise RuntimeError("Exit brackets require tp1 and runner legs")
+        """Place stop (all lots), TP1 limit, and optional runner limit."""
+        if not legs:
+            raise RuntimeError("Exit brackets require at least a TP1 leg")
 
         exit_side = self.SIDE_ASK if direction == "long" else self.SIDE_BID
         tp1_px = legs[0]["target"] / 4.0
-        opp_px = legs[1]["target"] / 4.0
         stop_px = legs[0]["stop"] / 4.0
+        tp1_qty = max(1, int(legs[0].get("qty") or TP1_LOTS))
+        runner_qty = 0
+        opp_px = None
+        if len(legs) >= 2:
+            runner_qty = max(0, int(legs[1].get("qty") or 0))
+            if runner_qty > 0:
+                opp_px = legs[1]["target"] / 4.0
+        stop_qty = tp1_qty + runner_qty
 
         # Place protective stop first
         stop = await self.place_order(
             contract_id=contract_id,
             side=exit_side,
-            size=LOTS,
+            size=stop_qty,
             order_type=self.ORDER_TYPE_STOP,
             stop_price=stop_px,
             custom_tag=f"stop-{uuid.uuid4().hex[:10]}",
@@ -1146,23 +1850,30 @@ class TopstepClient:
         tp1 = await self.place_order(
             contract_id=contract_id,
             side=exit_side,
-            size=1,
+            size=tp1_qty,
             order_type=self.ORDER_TYPE_LIMIT,
             limit_price=tp1_px,
             custom_tag=f"tp1-{uuid.uuid4().hex[:10]}",
         )
-        opp = await self.place_order(
-            contract_id=contract_id,
-            side=exit_side,
-            size=1,
-            order_type=self.ORDER_TYPE_LIMIT,
-            limit_price=opp_px,
-            custom_tag=f"opp-{uuid.uuid4().hex[:10]}",
-        )
+        opp = None
+        if runner_qty > 0 and opp_px is not None:
+            opp = await self.place_order(
+                contract_id=contract_id,
+                side=exit_side,
+                size=runner_qty,
+                order_type=self.ORDER_TYPE_LIMIT,
+                limit_price=opp_px,
+                custom_tag=f"opp-{uuid.uuid4().hex[:10]}",
+            )
         return {
             "tp1": tp1,
             "opp": opp,
             "stop": stop,
+            "sizes": {
+                "tp1": tp1_qty,
+                "runner": runner_qty,
+                "stop": stop_qty,
+            },
             "prices": {"tp1": tp1_px, "runner": opp_px, "stop": stop_px},
         }
 
@@ -1306,8 +2017,8 @@ class TopstepClient:
             )
             return {"action": "enter", "broker": result}
 
-        # Exit one strategy leg (1 contract) via partial close when possible.
-        size = 1
+        # Exit one strategy leg (scaled qty) via partial close when possible.
+        size = max(1, int(action.get("quantity") or 1))
         reason = action.get("reason")
         if reason in ("session_close", "manual_close"):
             result = await self.close_contract(contract_id)
@@ -1395,39 +2106,99 @@ def _flatten_broker_log(result: dict) -> dict:
     }
 
 
-def list_sessions(sessions_dir: Path = SESSIONS_DIR) -> list[dict]:
-    """Load session metadata from manifest.json."""
-    manifest_path = sessions_dir / "manifest.json"
+def _sessions_from_manifest(
+    manifest_path: Path,
+    dataset: str = "",
+    instrument: Optional[str] = None,
+) -> list[dict]:
     if not manifest_path.exists():
         return []
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    man_inst = str(manifest.get("instrument") or "mnq").lower()
+    if instrument and man_inst != instrument.lower():
+        return []
+    root = manifest_path.parent
     sessions = []
     for row in manifest.get("sessions", []):
         sessions.append({
             "date": row.get("date_eastern"),
             "file": row.get("file"),
-            "records": row.get("records"),
+            "records": row.get("ticks") or row.get("records"),
             "session_class": row.get("session_class"),
             "include_in_primary": row.get("include_in_primary", False),
-            "low": row.get("low"),
-            "high": row.get("high"),
+            "low": row.get("px_lo") or row.get("low"),
+            "high": row.get("px_hi") or row.get("high"),
             "note": row.get("note") or "",
+            "dataset": dataset or root.name,
+            "instrument": man_inst,
+            "sessions_dir": str(root),
         })
-    sessions.sort(key=lambda s: s["date"] or "", reverse=True)
     return sessions
 
 
+def list_sessions(
+    sessions_dir: Path = SESSIONS_DIR,
+    instrument: Optional[str] = None,
+) -> list[dict]:
+    """Load session metadata from legacy dir + output/datasets manifests."""
+    sessions: list[dict] = []
+    # Legacy single folder
+    sessions.extend(
+        _sessions_from_manifest(
+            sessions_dir / "manifest.json",
+            dataset=sessions_dir.name,
+            instrument=instrument,
+        )
+    )
+    if DATASETS_DIR.exists():
+        for man in sorted(DATASETS_DIR.glob("*/manifest.json")):
+            sessions.extend(
+                _sessions_from_manifest(
+                    man,
+                    dataset=man.parent.name,
+                    instrument=instrument,
+                )
+            )
+    # Prefer newest dataset for duplicate dates
+    by_date: dict[str, dict] = {}
+    for row in sessions:
+        d = row.get("date") or ""
+        if not d:
+            continue
+        prev = by_date.get(d)
+        if prev is None or (row.get("dataset") or "") >= (prev.get("dataset") or ""):
+            by_date[d] = row
+    out = list(by_date.values())
+    out.sort(key=lambda s: s["date"] or "", reverse=True)
+    return out
+
+
 def resolve_session_file(
-    session_date: str, sessions_dir: Path = SESSIONS_DIR
+    session_date: str,
+    sessions_dir: Optional[Path] = None,
+    instrument: Optional[str] = None,
 ) -> Path:
-    """Resolve a session date to its .npy path."""
-    for row in list_sessions(sessions_dir):
-        if row["date"] == session_date:
-            path = sessions_dir / row["file"]
-            if not path.exists():
-                raise FileNotFoundError(f"Session file missing: {path}")
+    """Resolve a session date to its .npz/.npy path."""
+    for row in list_sessions(instrument=instrument or INSTRUMENT):
+        if row["date"] != session_date:
+            continue
+        root = Path(row.get("sessions_dir") or sessions_dir or SESSIONS_DIR)
+        path = root / row["file"]
+        if path.exists():
             return path
-    # Fall back to conventional filename
+        # allow .npy alias
+        alt = root / f"{session_date}.npy"
+        if alt.exists():
+            return alt
+        raise FileNotFoundError(f"Session file missing: {path}")
+    if sessions_dir is None:
+        sessions_dir = SESSIONS_DIR
+    path = sessions_dir / f"{session_date}.npz"
+    if path.exists():
+        return path
     path = sessions_dir / f"{session_date}.npy"
     if path.exists():
         return path
@@ -1449,6 +2220,7 @@ class ConnectionManager:
         self.market_hub: Optional[TopstepMarketHub] = None
         self.value_area = DevelopingValueArea()
         self._live_queue: Optional[asyncio.Queue] = None
+        self.tick_store: Optional[LiveTickStore] = None
         self.diag: Optional[LiveDiagLog] = None
         self.broker_snapshot: dict = {
             "size": 0,
@@ -1702,28 +2474,154 @@ class ConnectionManager:
         return brackets
 
     async def on_single_leg_filled_broker(self, leg_key: str = "tp1"):
-        """After one leg closes, shrink stop to 1 lot and drop its order id."""
+        """After one leg closes, shrink stop to remaining qty; BE@TP1 moves stop."""
         self.working_exits[leg_key] = None
         stop_id = self.working_exits.get("stop")
         if not stop_id or not self.topstep or not TOPSTEP_ENABLE_ORDERS:
             return
+        remain = (
+            self.engine.remaining_stop_qty()
+            if self.engine
+            else max(1, LOTS - TP1_LOTS)
+        )
+        if remain <= 0:
+            return
+        stop_price = None
+        if MOVE_BE and leg_key == "tp1" and self.engine:
+            self.engine.apply_breakeven_stops()
+            if self.engine.position:
+                stop_price = self.engine.position.entry_price / 4.0
         try:
-            result = await self.topstep.modify_order(stop_id, size=1)
+            result = await self.topstep.modify_order(
+                stop_id, size=remain, stop_price=stop_price
+            )
             if self.diag:
                 self.diag.info(
                     "stop_resize",
                     orderId=stop_id,
-                    size=1,
+                    size=remain,
+                    stopPrice=stop_price,
+                    move_be=bool(stop_price is not None),
                     success=result.get("success"),
                     errorCode=result.get("errorCode"),
                 )
             await self.broadcast({
                 "type": "broker",
-                "data": {"action": "stop_resize", "broker": result, "size": 1},
+                "data": {
+                    "action": "stop_resize",
+                    "broker": result,
+                    "size": remain,
+                    "stopPrice": stop_price,
+                },
             })
         except Exception as e:
             if self.diag:
                 self.diag.info("stop_resize_error", error=str(e))
+
+    def get_cvd_filters(self) -> dict:
+        snap = None
+        if self.engine:
+            snap = self.engine.cvd.snapshot(
+                0, slope_secs=CVD_SLOPE_SECS, div_secs=CVD_DIV_SECS
+            )
+        return {
+            "success": True,
+            "slope_filter": CVD_SLOPE_FILTER,
+            "div_filter": CVD_DIV_FILTER,
+            "slope_secs": CVD_SLOPE_SECS,
+            "div_secs": CVD_DIV_SECS,
+            "samples": snap.samples if snap else 0,
+            "ready": snap.ready if snap else False,
+            "cvd": snap.cvd if snap else 0,
+            "slope": snap.slope if snap else 0.0,
+            "status": self._engine_status_with_broker(),
+        }
+
+    def set_cvd_filters(
+        self,
+        *,
+        slope_filter: Optional[bool] = None,
+        div_filter: Optional[bool] = None,
+        slope_secs: Optional[int] = None,
+        div_secs: Optional[int] = None,
+    ) -> dict:
+        global CVD_SLOPE_FILTER, CVD_DIV_FILTER, CVD_SLOPE_SECS, CVD_DIV_SECS
+        if slope_filter is not None:
+            CVD_SLOPE_FILTER = bool(slope_filter)
+        if div_filter is not None:
+            CVD_DIV_FILTER = bool(div_filter)
+        if slope_secs is not None:
+            CVD_SLOPE_SECS = max(30, min(3600, int(slope_secs)))
+        if div_secs is not None:
+            CVD_DIV_SECS = max(30, min(3600, int(div_secs)))
+        return self.get_cvd_filters()
+
+    def set_atr_lookback(self, atr_pts: Optional[float]) -> dict:
+        """Persist manual 5d ATR (pts) and apply to the live engine if running."""
+        if self.engine:
+            info = self.engine.set_manual_atr_pts(atr_pts)
+            status = self._engine_status_with_broker()
+            return {"success": True, **info, "status": status}
+
+        # No engine yet — write the same file the engine loads on start
+        if atr_pts is None:
+            saved = None
+        else:
+            pts = float(atr_pts)
+            if pts <= 0:
+                raise ValueError("atr_pts must be > 0")
+            saved = pts
+        ATR_MANUAL_PATH.parent.mkdir(parents=True, exist_ok=True)
+        ATR_MANUAL_PATH.write_text(
+            json.dumps({"atr_pts": saved}, indent=2),
+            encoding="utf-8",
+        )
+        tp1 = None
+        if saved is not None and ATR_MULT > 0:
+            mean_ticks = int(round(saved * 4.0))
+            raw = int(round(mean_ticks * ATR_MULT))
+            raw = max(TP1_MIN_TICKS, min(TP1_MAX_TICKS, raw))
+            tp1 = raw
+        return {
+            "success": True,
+            "atr_pts": saved,
+            "tp1_ticks": tp1,
+            "tp1_pts": None if tp1 is None else tp1 / 4.0,
+            "source": "manual" if saved is not None else "none",
+            "status": None,
+        }
+
+    def get_atr_lookback(self) -> dict:
+        if self.engine:
+            st = self.engine.get_status()
+            atr = st.get("atr") or {}
+            return {"success": True, **atr, "status": st}
+        manual = None
+        if ATR_MANUAL_PATH.exists():
+            try:
+                raw = json.loads(ATR_MANUAL_PATH.read_text(encoding="utf-8"))
+                if raw.get("atr_pts") is not None:
+                    manual = float(raw["atr_pts"])
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                pass
+        tp1 = None
+        if manual is not None and ATR_MULT > 0:
+            mean_ticks = int(round(manual * 4.0))
+            raw = int(round(mean_ticks * ATR_MULT))
+            tp1 = max(TP1_MIN_TICKS, min(TP1_MAX_TICKS, raw))
+        return {
+            "success": True,
+            "manual_pts": manual,
+            "lookback_pts": manual,
+            "tp1_ticks": tp1,
+            "tp1_pts": None if tp1 is None else tp1 / 4.0,
+            "source": "manual" if manual is not None else "none",
+            "warm": tp1 is not None,
+            "atr_timeframe": "15m RTH ATR(14)",
+            "atr_mult": ATR_MULT,
+            "atr_lookback_days": ATR_LOOKBACK_DAYS,
+            "status": None,
+        }
 
     async def update_runner_tp(self, price: float) -> dict:
         """Move the runner take-profit (engine + resting limit order)."""
@@ -2000,7 +2898,7 @@ class ConnectionManager:
                 note = "engine_trimmed_to_broker"
                 desync = True
                 # Likely TP1 fill at broker — resize stop to remaining size
-                if abs_size == 1:
+                if abs_size > 0 and abs_size <= max(1, LOTS - TP1_LOTS):
                     await self.on_single_leg_filled_broker("tp1")
             elif abs_size > engine_legs:
                 note = "broker_larger_than_engine"
@@ -2192,7 +3090,7 @@ class ConnectionManager:
         speed: Union[str, float] = 50,
     ):
         """Replay a historical RTH session from output/sessions/*.npy."""
-        path = resolve_session_file(session_date)
+        path = resolve_session_file(session_date, instrument=INSTRUMENT)
         data = await asyncio.to_thread(np.load, path)
 
         prices = np.ascontiguousarray(data["last"], dtype=np.int32)
@@ -2210,9 +3108,14 @@ class ConnectionManager:
             ),
         })
 
-        poc_arr, vah_arr, val_arr = await asyncio.to_thread(
-            rth_profile_for_session, prices, sizes, stamps
-        )
+        base, size = price_window(int(prices.min()), int(prices.max()))
+
+        def _build_profile():
+            return sweep_rth_profile(
+                prices, sizes, stamps, base=base, size=size
+            )
+
+        poc_arr, vah_arr, val_arr = await asyncio.to_thread(_build_profile)
 
         speed_key = (
             str(speed).lower()
@@ -2259,7 +3162,10 @@ class ConnectionManager:
                 val=int(val_arr[i]),
                 ts=ts,
             )
-            actions = self.engine.on_tick(price, ts, is_rth)
+            # Cap absurd volumes from legacy mis-mapped npz fields
+            raw_sz = int(sizes[i]) if i < len(sizes) else 1
+            vol = 1 if raw_sz <= 0 or raw_sz > 500 else raw_sz
+            actions = self.engine.on_tick(price, ts, is_rth, volume=vol)
 
             for action in actions:
                 await self.broadcast({"type": "action", "data": action})
@@ -2448,8 +3354,9 @@ class ConnectionManager:
                             self.working_exits[leg_key] = None
 
                         signed = await self._broker_signed_for_contract()
-                        if abs(signed) >= 2:
-                            # Limit may not have filled yet — market out 1 lot
+                        exit_qty = max(1, int(action.get("quantity") or 1))
+                        if abs(signed) >= exit_qty:
+                            # Limit may not have filled yet — market out leg qty
                             result = await self.topstep.execute_strategy_action(
                                 action,
                                 contract_id=self.contract_id,
@@ -2509,59 +3416,32 @@ class ConnectionManager:
             "status": self._engine_status_with_broker(),
         })
 
-    async def _process_live_trade(self, payload: dict):
-        trade = trade_from_payload(payload)
-        if not trade or not self.engine:
+    def _append_live_tick(self, trade) -> None:
+        """Persist print for VA rebuild / backtests (best-effort)."""
+        if not self.tick_store:
             return
-        # Ignore live prints until history seeding finishes
-        if not self.engine.entries_enabled and not getattr(
-            self, "_live_seed_done", False
-        ):
-            return
-
-        self.value_area.maybe_roll_day(trade.timestamp)
-        profile = self.value_area.add(trade.price_ticks, trade.volume)
-        if profile:
-            poc, vah, val = profile
-            self.engine.update_profile(
-                poc=poc, vah=vah, val=val, ts=trade.timestamp
+        try:
+            self.tick_store.append(
+                ts_100ns=timestamp_100ns(trade.timestamp),
+                price_ticks=int(trade.price_ticks),
+                volume=max(1, int(trade.volume)),
+                ts=trade.timestamp,
             )
+        except OSError as exc:
+            if self.diag:
+                self.diag.info("tick_store_append_failed", error=str(exc))
 
-        t = trade.timestamp.astimezone(EASTERN).time()
-        is_rth = RTH_START <= t < RTH_END
-        actions = self.engine.on_tick(trade.price_ticks, trade.timestamp, is_rth)
-        await self._execute_live_actions(actions)
-        await self._broadcast_live_tick(
-            trade.raw_price, trade.timestamp, force=bool(actions)
-        )
-
-    async def _seed_live_value_area(self, contract_id: str) -> dict:
-        """Rebuild today's RTH VA from History/retrieveBars before trading."""
-        now = datetime.now(EASTERN)
-        day = now.date()
-        rth_open = datetime.combine(day, RTH_START, tzinfo=EASTERN)
-        rth_end = datetime.combine(day, RTH_END, tzinfo=EASTERN)
-        end = min(now, rth_end)
-
-        if now < rth_open:
-            return {
-                "seeded": False,
-                "reason": "before_rth",
-                "bars": 0,
-                "message": "Before RTH open — VA will build from live trades",
-            }
-
-        await self.broadcast({
-            "type": "status",
-            "message": (
-                f"Seeding value area from {rth_open.strftime('%H:%M')} ET "
-                f"→ {end.strftime('%H:%M')} ET (no trades until ready)…"
-            ),
-        })
-
-        # 1-second bars; chunk to stay under the 20k bar API limit
+    async def _fetch_history_bars(
+        self,
+        contract_id: str,
+        start: datetime,
+        end: datetime,
+    ) -> list[dict]:
+        """Pull 1s bars (1m fallback) for [start, end)."""
+        if end <= start:
+            return []
         chunk = timedelta(seconds=15_000)
-        cursor = rth_open
+        cursor = start
         all_bars: list[dict] = []
         while cursor < end and self.running:
             chunk_end = min(cursor + chunk, end)
@@ -2577,7 +3457,6 @@ class ConnectionManager:
                     include_partial_bar=True,
                 )
             except Exception as e:
-                # Fall back to 1-minute bars if second bars are unavailable
                 await self.broadcast({
                     "type": "status",
                     "message": (
@@ -2587,7 +3466,7 @@ class ConnectionManager:
                 })
                 bars = await self.topstep.retrieve_bars(
                     contract_id=contract_id,
-                    start_time=rth_open.astimezone(timezone.utc),
+                    start_time=start.astimezone(timezone.utc),
                     end_time=end.astimezone(timezone.utc),
                     unit=2,
                     unit_number=1,
@@ -2595,14 +3474,130 @@ class ConnectionManager:
                     live=TOPSTEP_CONTRACT_LIVE,
                     include_partial_bar=True,
                 )
-                all_bars = bars
-                break
+                return bars
             all_bars.extend(bars)
             cursor = chunk_end
+        return all_bars
 
-        profile, last_close, used = await asyncio.to_thread(
-            seed_value_area_from_bars, self.value_area, all_bars
+    async def _process_live_trade(self, payload: dict):
+        trade = trade_from_payload(payload)
+        if not trade or not self.engine:
+            return
+
+        # Always persist RTH prints so a restart can rebuild from ticks.
+        t = trade.timestamp.astimezone(EASTERN).time()
+        is_rth = RTH_START <= t < RTH_END
+        if is_rth:
+            self._append_live_tick(trade)
+
+        # Ignore strategy/VA updates until history seeding finishes
+        if not self.engine.entries_enabled and not getattr(
+            self, "_live_seed_done", False
+        ):
+            return
+
+        self.value_area.maybe_roll_day(trade.timestamp)
+        profile = self.value_area.add(trade.price_ticks, trade.volume)
+        if profile:
+            poc, vah, val = profile
+            self.engine.update_profile(
+                poc=poc, vah=vah, val=val, ts=trade.timestamp
+            )
+
+        actions = self.engine.on_tick(
+            trade.price_ticks,
+            trade.timestamp,
+            is_rth,
+            volume=max(1, int(trade.volume)),
         )
+        await self._execute_live_actions(actions)
+        await self._broadcast_live_tick(
+            trade.raw_price, trade.timestamp, force=bool(actions)
+        )
+
+    async def _seed_live_value_area(self, contract_id: str) -> dict:
+        """Rebuild today's RTH VA: prefer stored live ticks; bars only for gaps."""
+        now = datetime.now(EASTERN)
+        day = now.date()
+        day_s = day.isoformat()
+        rth_open = datetime.combine(day, RTH_START, tzinfo=EASTERN)
+        rth_end = datetime.combine(day, RTH_END, tzinfo=EASTERN)
+        end = min(now, rth_end)
+
+        if now < rth_open:
+            return {
+                "seeded": False,
+                "reason": "before_rth",
+                "bars": 0,
+                "ticks": 0,
+                "message": "Before RTH open — VA will build from live trades",
+            }
+
+        open_100ns = timestamp_100ns(rth_open)
+        end_100ns = timestamp_100ns(end)
+        cov = tick_coverage(INSTRUMENT, day_s)
+        ts_arr, px_arr, vol_arr = load_ticks(
+            INSTRUMENT,
+            day_s,
+            start_100ns=open_100ns,
+            end_100ns=end_100ns,
+        )
+
+        await self.broadcast({
+            "type": "status",
+            "message": (
+                f"Seeding value area {rth_open.strftime('%H:%M')}→"
+                f"{end.strftime('%H:%M')} ET "
+                f"({cov.get('n', 0):,} stored ticks)…"
+            ),
+        })
+
+        bars_used = 0
+        ticks_used = 0
+        profile = None
+        last_close = None
+        bar_end = end
+
+        # Gap before first stored tick → Topstep bars only for that window
+        if len(ts_arr) > 0:
+            first_ts = from_100ns(int(ts_arr[0])).astimezone(EASTERN)
+            if first_ts > rth_open + timedelta(seconds=2):
+                bar_end = first_ts
+                await self.broadcast({
+                    "type": "status",
+                    "message": (
+                        f"Filling VA gap with bars until first stored tick "
+                        f"@ {first_ts.strftime('%H:%M:%S')} ET…"
+                    ),
+                })
+                all_bars = await self._fetch_history_bars(
+                    contract_id, rth_open, bar_end
+                )
+                profile, last_close, bars_used = await asyncio.to_thread(
+                    seed_value_area_from_bars,
+                    self.value_area,
+                    all_bars,
+                    end_before=first_ts,  # py3.9+: to_thread passes kwargs
+                )
+            # Prefer exact ticks for the covered range
+            profile2, last2, ticks_used = await asyncio.to_thread(
+                seed_value_area_from_ticks,
+                self.value_area,
+                ts_arr,
+                px_arr,
+                vol_arr,
+            )
+            if profile2:
+                profile = profile2
+            if last2 is not None:
+                last_close = last2
+        else:
+            all_bars = await self._fetch_history_bars(
+                contract_id, rth_open, end
+            )
+            profile, last_close, bars_used = await asyncio.to_thread(
+                seed_value_area_from_bars, self.value_area, all_bars
+            )
 
         ts = end
         if profile:
@@ -2622,9 +3617,20 @@ class ConnectionManager:
                 last_close or ticks_to_price(poc), ts, force=True
             )
 
+        parts = []
+        if ticks_used:
+            parts.append(f"{ticks_used:,} stored ticks")
+        if bars_used:
+            parts.append(f"{bars_used:,} history bars")
+        msg = (
+            "VA seeded from " + " + ".join(parts)
+            if parts
+            else "No ticks/bars — VA will build from live trades"
+        )
         return {
-            "seeded": used > 0,
-            "bars": used,
+            "seeded": ticks_used > 0 or bars_used > 0,
+            "bars": bars_used,
+            "ticks": ticks_used,
             "profile": {
                 "poc": self.engine.profile.poc / 4.0,
                 "vah": self.engine.profile.vah / 4.0,
@@ -2632,21 +3638,22 @@ class ConnectionManager:
             }
             if self.engine.profile.poc
             else None,
-            "message": (
-                f"VA seeded from {used:,} bars"
-                if used
-                else "No history bars returned — VA will build from live trades"
-            ),
+            "message": msg,
         }
 
     async def _process_live_quote(self, payload: dict):
         """UI mark from quotes only — strategy is driven by trades."""
         if not self.engine:
             return
+        bid = payload.get("bestBid")
+        ask = payload.get("bestAsk")
+        if bid is not None and ask is not None:
+            self.engine.set_bbo(
+                price_to_ticks(float(bid)),
+                price_to_ticks(float(ask)),
+            )
         last = payload.get("lastPrice")
         if last is None:
-            bid = payload.get("bestBid")
-            ask = payload.get("bestAsk")
             if bid is None or ask is None:
                 return
             last = (float(bid) + float(ask)) / 2.0
@@ -2680,6 +3687,9 @@ class ConnectionManager:
         self._live_queue = asyncio.Queue(maxsize=5000)
         self._live_seed_done = False
         self.engine.entries_enabled = False
+        if self.tick_store:
+            self.tick_store.close()
+        self.tick_store = LiveTickStore(INSTRUMENT)
 
         await self.broadcast({
             "type": "status",
@@ -2710,6 +3720,7 @@ class ConnectionManager:
                     "va_seed",
                     seeded=seed.get("seeded"),
                     bars=seed.get("bars"),
+                    ticks=seed.get("ticks"),
                     reason=seed.get("reason"),
                     poc=(seed.get("profile") or {}).get("poc"),
                     vah=(seed.get("profile") or {}).get("vah"),
@@ -2839,6 +3850,13 @@ class ConnectionManager:
         if self.diag and self.running:
             self.diag.info("session_stop", mode=self.mode)
         self.running = False
+        if self.tick_store:
+            try:
+                self.tick_store.flush()
+                self.tick_store.close()
+            except OSError:
+                pass
+            self.tick_store = None
 
         task = self.replay_task
         self.replay_task = None
@@ -2864,6 +3882,13 @@ class ConnectionManager:
         if self.diag and self.running:
             self.diag.info("session_stop", mode=self.mode)
         self.running = False
+        if self.tick_store:
+            try:
+                self.tick_store.flush()
+                self.tick_store.close()
+            except OSError:
+                pass
+            self.tick_store = None
         if self.replay_task and not self.replay_task.done():
             self.replay_task.cancel()
         if self.market_hub:
@@ -3018,20 +4043,87 @@ async def websocket_endpoint(websocket: WebSocket):
                         "message": f"Runner update failed: {e}",
                     })
 
+            elif cmd == "set_atr_lookback":
+                try:
+                    raw = data.get("atr_pts", None)
+                    atr_pts = None if raw is None or raw == "" else float(raw)
+                    result = manager.set_atr_lookback(atr_pts)
+                    pts = result.get("atr_pts")
+                    tp1 = result.get("tp1_pts")
+                    await websocket.send_json({
+                        "type": "atr_lookback",
+                        "success": True,
+                        "atr_pts": pts,
+                        "tp1_pts": tp1,
+                        "status": result.get("status"),
+                        "message": (
+                            "5d ATR cleared"
+                            if pts is None
+                            else (
+                                f"5d ATR {pts:.2f} pt → TP1 "
+                                f"{(tp1 or 0):.2f} pt"
+                            )
+                        ),
+                    })
+                except Exception as e:
+                    await websocket.send_json({
+                        "type": "status",
+                        "message": f"ATR lookback update failed: {e}",
+                    })
+
     except WebSocketDisconnect:
         manager.disconnect(websocket)
 
 
 @app.get("/api/sessions")
-async def get_sessions():
+async def get_sessions(instrument: Optional[str] = None):
     """List local historical sessions available for replay."""
-    sessions = list_sessions()
+    inst = (instrument or INSTRUMENT).lower()
+    sessions = list_sessions(instrument=inst)
     return {
         "success": True,
+        "instrument": inst,
         "sessions_dir": str(SESSIONS_DIR),
+        "datasets_dir": str(DATASETS_DIR),
         "count": len(sessions),
         "sessions": sessions,
+        "champion": instrument_status(),
     }
+
+
+@app.get("/api/strategy/instrument")
+async def get_instrument_api():
+    return {"success": True, **instrument_status()}
+
+
+@app.post("/api/strategy/instrument")
+async def set_instrument_api(payload: InstrumentRequest):
+    """Switch MNQ/MES geometry, enabled set, and/or lot size scale.
+
+    Blocked while a strategy is running.
+    """
+    if manager.running:
+        return {
+            "success": False,
+            "error": "Stop the strategy before changing instrument / size",
+        }
+    try:
+        info = apply_instrument_profile(
+            payload.instrument,
+            enabled=payload.enabled,
+            size_scale=payload.size_scale,
+        )
+        # Clear Topstep client so next live start re-resolves the contract
+        if manager.topstep:
+            try:
+                await manager.topstep.close()
+            except Exception:
+                pass
+            manager.topstep = None
+            manager.contract_id = None
+        return {"success": True, **info}
+    except (KeyError, ValueError) as e:
+        return {"success": False, "error": str(e)}
 
 
 @app.get("/api/account")
@@ -3082,6 +4174,47 @@ async def update_runner_tp(payload: RunnerTPRequest):
     """Update runner take-profit price: {\"price\": 26350.25}."""
     try:
         return await manager.update_runner_tp(payload.price)
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.get("/api/strategy/atr-lookback")
+async def get_atr_lookback():
+    """Current manual/auto 5-day mean ATR and implied TP1."""
+    try:
+        return manager.get_atr_lookback()
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/api/strategy/atr-lookback")
+async def set_atr_lookback(payload: AtrLookbackRequest):
+    """Set manual 5-day mean ATR in points (ATR(14) on 15m RTH). null clears."""
+    try:
+        return manager.set_atr_lookback(payload.atr_pts)
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.get("/api/strategy/cvd")
+async def get_cvd_filters():
+    """CVD slope / divergence entry filter state."""
+    try:
+        return manager.get_cvd_filters()
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/api/strategy/cvd")
+async def set_cvd_filters(payload: CvdFilterRequest):
+    """Enable/disable CVD slope and/or divergence filters (default 5m windows)."""
+    try:
+        return manager.set_cvd_filters(
+            slope_filter=payload.slope_filter,
+            div_filter=payload.div_filter,
+            slope_secs=payload.slope_secs,
+            div_secs=payload.div_secs,
+        )
     except Exception as e:
         return {"success": False, "error": str(e)}
 

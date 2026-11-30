@@ -1,0 +1,57 @@
+# Decisions
+
+Log every material project decision here with the **why**, so future work (and agents) can stay consistent without rediscovering context.
+
+Format:
+
+```
+| N | YYYY-MM-DD |
+**Short title.**
+Reasoning and consequences in a short paragraph.
+```
+
+Append new decided items under **Decided** with the next integer. Put unfinished ideas under **Proposed**.
+
+---
+
+## Decided
+
+| 1 | 2026-11-28 |
+**NinjaTrader exports are UTC, not Central.**
+Afternoon CVD / session windows that assumed CT were wrong. Load and filter RTH in Eastern from UTC timestamps (`analyze_cvd_va --tz utc`, RTH-only). Re-runs after this fix are the trustworthy ones.
+
+| 2 | 2026-11-28 |
+**Prove the strategy on tick data; bar VA is not close enough for claims.**
+Jul-31 showed 1s-path + tick VA ≈ pure tick, while 1s-built VA invented phantom entries. Non-tick / TV-style VP is fine for screenshots or rough screens only. Prioritize multi-year MNQ (and MES) ticks; hold out OOS after rules freeze.
+
+| 3 | 2026-11-28 |
+**Skip reclaim→retest entries after leaving the value area.**
+If price prints through VAL (long-armed) or VAH (short-armed) without a fill, disarm. Re-arm only via a fresh POC cross (other side). Stops “outside → back in → re-cross” setups that often appear when the 10:15 window (or a gap) missed the first pierce. Implemented in `sweep.simulate` and live `main.py`.
+
+| 4 | 2026-11-28 |
+**Champion TP1 uses 15m ATR, not 5m.**
+TP1 = 0.75 × mean of prior 5 RTH sessions’ ATR(14) on 15-minute bars, clamped to instrument min/max. Optional manual 5d ATR override for live. Session developing Wilder ATR(14) is shown on the dashboard for comparison only — it does not size TP1 unless wired that way later.
+
+| 5 | 2026-11-28 |
+**Live late-start VA is seeded from 1s OHLC history, not ticks.**
+`_seed_live_value_area` pulls Topstep 1s bars (1m fallback) from 09:30 ET → now, then continues on live ticks. Entries stay disabled until seed finishes. For the most accurate developing VA, start the strategy at or before RTH open so the whole profile is tick-built.
+
+| 6 | 2026-11-28 |
+**Research charts that must survive Pi-hole / IDE canvas issues go on localhost Vite.**
+Cursor canvases are local IDE previews (not the Vite app); failures were compile/worker issues. Durable research UIs live under `frontend/` (e.g. `tick-vs-1s.html`, `trade-days.html`) with no Google Fonts dependency. Vite proxy targets `127.0.0.1:8000` (IPv4) because uvicorn binds there and Windows `localhost` can resolve to `::1`.
+
+| 7 | 2026-11-30 |
+**Project decisions are recorded in `docs/DECISIONS.md`.**
+Same pattern as a friend project log: numbered decided items with date + why, plus a proposed section. Agents and humans should read this before changing strategy geometry, data assumptions, or live seeding behavior, and append when a new decision sticks.
+
+| 8 | 2026-11-30 |
+**Persist live RTH ticks and prefer them when reseeding VA.**
+Append prints to `output/live/ticks/{instrument}/{day}.bin`. On live start, rebuild VA from stored ticks first; use Topstep 1s/1m bars only for the gap before the first stored tick (or the full open→now window if no file). Same store exports to session `.npz` for backtests (`python live_tick_store.py export --day …`). Avoids losing tick-accurate VA across Cursor/API restarts mid-session.
+
+---
+
+## Proposed, awaiting review
+
+| P1 | 2026-11-28 |
+**How much tick history is “enough” before calling the edge proven.**
+Working bar: ≥1–2 years RTH across regimes for a believable claim; 3+ with locked rules + OOS / walk-forward for a stronger one. Current 2026 slices are develop/stress-test only — not proof. Revisit after more continuous MNQ/MES ticks land.

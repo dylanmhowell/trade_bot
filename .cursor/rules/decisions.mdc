@@ -1,0 +1,11 @@
+---
+description: Consult and update docs/DECISIONS.md for lasting project choices
+alwaysApply: true
+---
+
+# Decisions log
+
+- Before changing strategy geometry, data assumptions (tick vs bar VA, TZ), live seeding, or ATR/TP1 rules, read `docs/DECISIONS.md`.
+- When a material decision is locked in (not a transient experiment), append the next `| N | YYYY-MM-DD |` entry under **Decided** with a short title and why.
+- Put open options under **Proposed, awaiting review** as `| P# | date |` until accepted or dropped.
+- Do not rewrite old decided entries; add a new entry that supersedes and reference the prior number.

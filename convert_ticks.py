@@ -1,16 +1,24 @@
 """Convert a NinjaTrader tick export to one .npz per session.
 
 Format: yyyyMMdd HHmmss ffffff;bid;last;ask;volume
-Timestamps are Chicago time. Output is split by Eastern trading date.
+Timestamps are Chicago time by default. Output is split by Eastern trading date.
+
+Use --instrument mnq|mes so the manifest carries tick value + champion metadata
+and the price histogram window is sized automatically (no more BASE/SIZE skips).
 """
 
+from __future__ import annotations
+
 import argparse
+import json
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
+
+from instruments import champion_params, get_instrument, price_window
 
 EASTERN = ZoneInfo("America/New_York")
 CT = ZoneInfo("America/Chicago")
@@ -18,8 +26,6 @@ UTC = ZoneInfo("UTC")
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 ZONES = {"ct": CT, "et": EASTERN, "utc": UTC}
 
-BASE = 80000
-SIZE = 80000
 TICK_SIZE = 0.25
 
 
@@ -30,7 +36,7 @@ def to_100ns(dt):
             + e.microseconds * 10)
 
 
-def parse_line(line, tz, last_field, vol_field):
+def parse_line(line, tz, last_field, vol_field, keep_bbo: bool = False):
     parts = line.split(";")
     if len(parts) < max(last_field, vol_field):
         return None
@@ -51,72 +57,169 @@ def parse_line(line, tz, last_field, vol_field):
         return None
     if sz <= 0 or px <= 0:
         return None
-    return dt.replace(microsecond=micro, tzinfo=tz), px, sz
+    dt = dt.replace(microsecond=micro, tzinfo=tz)
+    if not keep_bbo:
+        return dt, px, sz
+    try:
+        bid = float(parts[1])
+        ask = float(parts[3])
+    except (ValueError, IndexError):
+        return None
+    return dt, px, sz, bid, ask
+
+
+def default_out_dir(instrument: str, days: list[str]) -> Path:
+    start = days[0]
+    end = days[-1]
+    return Path("output/datasets") / f"tick_{instrument}_{start}_to_{end}"
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("src", type=Path)
-    ap.add_argument("--out", type=Path, default=Path("output/sessions"))
+    ap = argparse.ArgumentParser(
+        description="Convert NT .Last.txt ticks → session .npz dataset",
+    )
+    ap.add_argument("src", type=Path, nargs="+",
+                    help="one or more NinjaTrader Last.txt exports")
+    ap.add_argument("--out", type=Path, default=None,
+                    help="dataset folder (default: output/datasets/tick_<inst>_<start>_to_<end>)")
+    ap.add_argument("--instrument", choices=("mnq", "mes"), default="mnq")
     ap.add_argument("--tz", choices=list(ZONES), default="ct")
-    ap.add_argument("--last-field", type=int, default=2)
-    ap.add_argument("--vol-field", type=int, default=4)
+    # 1-based index into semicolon fields AFTER the timestamp:
+    #   parts[0]=timestamp, [1]=bid, [2]=last, [3]=ask, [4]=volume
+    # so last=3, volume=5 (matches check_tz.py). Old defaults 2/4 wrongly
+    # stored bid as price and ask as size.
+    ap.add_argument("--last-field", type=int, default=3,
+                    help="1-based semicolon field for last trade (default 3)")
+    ap.add_argument("--vol-field", type=int, default=5,
+                    help="1-based semicolon field for trade size (default 5)")
+    ap.add_argument("--keep-bbo", action="store_true",
+                    help="also store bid/ask arrays for CVD / Lee-Ready")
+    ap.add_argument("--pad-ticks", type=int, default=2000,
+                    help="histogram pad beyond observed min/max (quarter-ticks)")
     args = ap.parse_args()
 
-    args.out.mkdir(parents=True, exist_ok=True)
+    inst = get_instrument(args.instrument)
+    champ = champion_params(args.instrument)
     tz = ZONES[args.tz]
 
-    by_day = defaultdict(lambda: ([], [], []))
+    # day -> (stamps, last, volume[, bid, ask])
+    by_day = defaultdict(lambda: ([], [], [], [], []) if args.keep_bbo else ([], [], []))
     skipped = 0
+    sources = []
 
-    with args.src.open() as f:
-        for line in f:
-            line = line.strip()
-            if not line or line[0].isalpha():
-                continue
-            rec = parse_line(line, tz, args.last_field, args.vol_field)
-            if rec is None:
-                skipped += 1
-                continue
-            dt, px, sz = rec
-            et = dt.astimezone(EASTERN)
-            key = et.date().isoformat()
-            stamps, prices, sizes = by_day[key]
-            stamps.append(to_100ns(dt))
-            prices.append(int(round(px / TICK_SIZE)))
-            sizes.append(sz)
+    for src in args.src:
+        if not src.exists():
+            raise SystemExit(f"missing source: {src}")
+        sources.append(str(src))
+        print(f"reading {src} ...", flush=True)
+        with src.open(encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line[0].isalpha():
+                    continue
+                rec = parse_line(
+                    line, tz, args.last_field, args.vol_field,
+                    keep_bbo=args.keep_bbo,
+                )
+                if rec is None:
+                    skipped += 1
+                    continue
+                if args.keep_bbo:
+                    dt, px, sz, bid, ask = rec
+                else:
+                    dt, px, sz = rec
+                    bid = ask = None
+                et = dt.astimezone(EASTERN)
+                key = et.date().isoformat()
+                bucket = by_day[key]
+                bucket[0].append(to_100ns(dt))
+                bucket[1].append(int(round(px / TICK_SIZE)))
+                bucket[2].append(sz)
+                if args.keep_bbo:
+                    bucket[3].append(int(round(bid / TICK_SIZE)))
+                    bucket[4].append(int(round(ask / TICK_SIZE)))
 
     if not by_day:
-        raise SystemExit(f"{args.src}: no usable rows (skipped {skipped})")
+        raise SystemExit(f"no usable rows (skipped {skipped})")
 
-    manifest = {"sessions": []}
-    for day in sorted(by_day):
-        stamps, prices, sizes = by_day[day]
+    days = sorted(by_day)
+    out = args.out or default_out_dir(args.instrument, days)
+    out.mkdir(parents=True, exist_ok=True)
+
+    global_lo = min(int(np.min(by_day[d][1])) for d in days)
+    global_hi = max(int(np.max(by_day[d][1])) for d in days)
+    base, size = price_window(global_lo, global_hi, pad_ticks=args.pad_ticks)
+
+    manifest = {
+        "instrument": args.instrument,
+        "tick_cents": champ["tick_cents"],
+        "point_value_cents": champ["point_value_cents"],
+        "tick_size": inst["tick_size"],
+        "base": base,
+        "size": size,
+        "champion": {
+            "stop_ticks": champ["stop_ticks"],
+            "opp_pull_ticks": champ["opp_pull_ticks"],
+            "min_poc_dist": champ["min_poc_dist"],
+            "atr_mult": champ["atr_mult"],
+            "atr_lookback_days": champ["atr_lookback_days"],
+            "tp1_min_ticks": champ["tp1_min_ticks"],
+            "tp1_max_ticks": champ["tp1_max_ticks"],
+            "move_be": champ["move_be"],
+            "no_friday": champ["no_friday"],
+        },
+        "sources": sources,
+        "sessions": [],
+    }
+
+    for day in days:
+        bucket = by_day[day]
+        stamps, prices, sizes = bucket[0], bucket[1], bucket[2]
         last = np.asarray(prices, dtype=np.int32)
         lo, hi = int(last.min()), int(last.max())
-        if lo < BASE or hi >= BASE + SIZE:
+        if lo < base or hi >= base + size:
             print(f"{day}: SKIP - ticks {lo}..{hi} outside "
-                  f"{BASE}..{BASE + SIZE}")
+                  f"{base}..{base + size}")
             continue
-        dst = args.out / f"{day}.npz"
-        np.savez_compressed(
-            dst, last=last,
+        dst = out / f"{day}.npz"
+        arrays = dict(
+            last=last,
             volume=np.asarray(sizes, dtype=np.int64),
-            ts_100ns=np.asarray(stamps, dtype=np.int64))
+            ts_100ns=np.asarray(stamps, dtype=np.int64),
+        )
+        if args.keep_bbo:
+            arrays["bid"] = np.asarray(bucket[3], dtype=np.int32)
+            arrays["ask"] = np.asarray(bucket[4], dtype=np.int32)
+        np.savez_compressed(dst, **arrays)
         manifest["sessions"].append({
             "date_eastern": day,
             "file": dst.name,
             "include_in_primary": True,
+            "px_lo": lo / 4.0,
+            "px_hi": hi / 4.0,
+            "ticks": len(stamps),
         })
-        first = datetime.fromtimestamp(stamps[0] / 10_000_000, UTC).astimezone(EASTERN)
-        end = datetime.fromtimestamp(stamps[-1] / 10_000_000, UTC).astimezone(EASTERN)
-        print(f"{day}.npz  {len(stamps):>9,} ticks  "
-              f"{first:%H:%M}..{end:%H:%M} ET  px {lo/4:.2f}..{hi/4:.2f}")
+        first = datetime.fromtimestamp(
+            stamps[0] / 10_000_000, UTC
+        ).astimezone(EASTERN)
+        end = datetime.fromtimestamp(
+            stamps[-1] / 10_000_000, UTC
+        ).astimezone(EASTERN)
+        print(
+            f"{day}.npz  {len(stamps):>9,} ticks  "
+            f"{first:%H:%M}..{end:%H:%M} ET  px {lo/4:.2f}..{hi/4:.2f}",
+            flush=True,
+        )
 
-    (args.out / "manifest.json").write_text(
-        __import__("json").dumps(manifest, indent=2))
-    print(f"\n{len(manifest['sessions'])} sessions -> "
-          f"{args.out / 'manifest.json'}  (skipped {skipped} rows)")
+    (out / "manifest.json").write_text(
+        json.dumps(manifest, indent=2), encoding="utf-8"
+    )
+    print(
+        f"\n{len(manifest['sessions'])} sessions -> {out / 'manifest.json'}"
+        f"  instrument={args.instrument} base={base} size={size}"
+        f"  (skipped {skipped} rows)",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

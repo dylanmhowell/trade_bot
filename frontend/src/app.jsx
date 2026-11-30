@@ -45,6 +45,14 @@ function App() {
   const [replayProgress, setReplayProgress] = useState(null);
   const [soundOn, setSoundOn] = useState(true);
   const [topstepSession, setTopstepSession] = useState(null);
+  const [atrInfo, setAtrInfo] = useState(null);
+  const [atrInput, setAtrInput] = useState('');
+  const [atrSaving, setAtrSaving] = useState(false);
+  const [instrument, setInstrument] = useState('mnq');
+  const [enabledInstruments, setEnabledInstruments] = useState(['mnq']);
+  const [sizeScale, setSizeScale] = useState(1);
+  const [instrumentInfo, setInstrumentInfo] = useState(null);
+  const [instrumentBusy, setInstrumentBusy] = useState(false);
   const wsRef = useRef(null);
   const soundOnRef = useRef(true);
 
@@ -69,21 +77,171 @@ function App() {
     return () => ws.close();
   }, []);
 
+  const loadSessions = async (inst) => {
+    const res = await fetch(
+      `/api/sessions?instrument=${encodeURIComponent(inst || instrument)}`
+    );
+    const data = await res.json();
+    if (!data.success) return;
+    const list = data.sessions || [];
+    setSessions(list);
+    if (data.champion) setInstrumentInfo(data.champion);
+    if (list.length) {
+      setSessionDate((prev) =>
+        list.some((s) => s.date === prev) ? prev : list[0].date
+      );
+    } else {
+      setSessionDate('');
+    }
+  };
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetch('/api/sessions');
-        const data = await res.json();
-        if (cancelled || !data.success) return;
-        const list = data.sessions || [];
-        setSessions(list);
-        if (list.length && !sessionDate) {
-          const primary = list.find((s) => s.include_in_primary) || list[0];
-          setSessionDate(primary.date);
-        }
+        const instRes = await fetch('/api/strategy/instrument');
+        const instData = await instRes.json();
+        if (cancelled || !instData.success) return;
+        const inst = (instData.instrument || 'mnq').toLowerCase();
+        setInstrument(inst);
+        setEnabledInstruments(
+          Array.isArray(instData.enabled) && instData.enabled.length
+            ? instData.enabled.map((x) => String(x).toLowerCase())
+            : [inst]
+        );
+        setSizeScale(Math.max(1, Math.min(4, Number(instData.size_scale) || 1)));
+        setInstrumentInfo(instData);
+        await loadSessions(inst);
       } catch {
         // Backend may not be up yet; user can retry after starting main.py
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [connected]);
+
+  const applyInstrumentConfig = async ({
+    nextInstrument,
+    nextEnabled,
+    nextScale,
+  }) => {
+    if (running || instrumentBusy) return;
+    const inst = (nextInstrument || instrument || 'mnq').toLowerCase();
+    const enabled = (nextEnabled || enabledInstruments || [inst])
+      .map((x) => String(x).toLowerCase())
+      .filter((x) => x === 'mnq' || x === 'mes');
+    if (!enabled.length) {
+      showToast('Enable MNQ, MES, or both', true);
+      return;
+    }
+    if (!enabled.includes(inst)) {
+      showToast(`${inst.toUpperCase()} is not enabled`, true);
+      return;
+    }
+    const scale = Math.max(
+      1,
+      Math.min(4, Number(nextScale ?? sizeScale) || 1)
+    );
+    setInstrumentBusy(true);
+    try {
+      const res = await fetch('/api/strategy/instrument', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          instrument: inst,
+          enabled,
+          size_scale: scale,
+        }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        showToast(data.error || 'Instrument update failed', true);
+        return;
+      }
+      const active = (data.instrument || inst).toLowerCase();
+      setInstrument(active);
+      setEnabledInstruments(
+        Array.isArray(data.enabled) && data.enabled.length
+          ? data.enabled.map((x) => String(x).toLowerCase())
+          : enabled
+      );
+      setSizeScale(Math.max(1, Math.min(4, Number(data.size_scale) || scale)));
+      setInstrumentInfo(data);
+      await loadSessions(active);
+      const lots = Number(data.lots) || 2 * scale;
+      const tp1 = Number(data.tp1_lots) || Math.max(1, Math.floor(lots / 2));
+      const runner = Number(data.runner_lots) || lots - tp1;
+      const risk$ = Number(data.stop_risk_dollars) || scale * 240;
+      showToast(
+        `${active.toUpperCase()} · ${scale}× · $${risk$.toFixed(0)} stop risk · ${lots} lots (${tp1}@TP1 + ${runner} runner)`
+      );
+    } catch (e) {
+      showToast(String(e.message || e), true);
+    } finally {
+      setInstrumentBusy(false);
+    }
+  };
+
+  const enableMode = (() => {
+    const hasMnq = enabledInstruments.includes('mnq');
+    const hasMes = enabledInstruments.includes('mes');
+    if (hasMnq && hasMes) return 'both';
+    if (hasMes) return 'mes';
+    return 'mnq';
+  })();
+
+  const setEnableMode = (mode) => {
+    if (running) return;
+    if (mode === 'both') {
+      applyInstrumentConfig({
+        nextInstrument: instrument,
+        nextEnabled: ['mnq', 'mes'],
+      });
+      return;
+    }
+    applyInstrumentConfig({
+      nextInstrument: mode,
+      nextEnabled: [mode],
+    });
+  };
+
+  const switchInstrument = (next) => {
+    if (next === instrument || running) return;
+    if (!enabledInstruments.includes(next) && enableMode !== 'both') {
+      // Selecting a disabled instrument turns that mode on exclusively
+      applyInstrumentConfig({ nextInstrument: next, nextEnabled: [next] });
+      return;
+    }
+    applyInstrumentConfig({
+      nextInstrument: next,
+      nextEnabled:
+        enableMode === 'both' ? ['mnq', 'mes'] : enabledInstruments,
+    });
+  };
+
+  const changeSizeScale = (scale) => {
+    if (running) return;
+    const next = Math.max(1, Math.min(4, Number(scale) || 1));
+    if (next === sizeScale) return;
+    setSizeScale(next); // optimistic while request in flight
+    applyInstrumentConfig({ nextScale: next });
+  };
+
+  useEffect(() => {
+    if (!connected) return undefined;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/strategy/atr-lookback');
+        const data = await res.json();
+        if (cancelled || !data.success) return;
+        setAtrInfo(data);
+        if (data.manual_pts != null) {
+          setAtrInput(String(data.manual_pts));
+        }
+      } catch {
+        // Backend may not be up yet
       }
     })();
     return () => {
@@ -96,10 +254,49 @@ function App() {
     window.setTimeout(() => setToast(null), 4000);
   };
 
+  const saveAtrLookback = async (clear = false) => {
+    setAtrSaving(true);
+    try {
+      const body = clear ? { atr_pts: null } : { atr_pts: Number(atrInput) };
+      if (!clear && (!Number.isFinite(body.atr_pts) || body.atr_pts <= 0)) {
+        showToast('Enter a 5d ATR in points (> 0)', true);
+        return;
+      }
+      const res = await fetch('/api/strategy/atr-lookback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        showToast(data.error || 'ATR update failed', true);
+        return;
+      }
+      setAtrInfo(data);
+      if (data.status) setStatus(data.status);
+      if (clear) setAtrInput('');
+      else setAtrInput(String(data.atr_pts));
+      const pts = data.atr_pts;
+      const tp1 = data.tp1_pts;
+      showToast(
+        pts == null
+          ? '5d ATR cleared'
+          : `5d ATR ${Number(pts).toFixed(2)} pt → TP1 ${Number(tp1 || 0).toFixed(2)} pt`
+      );
+    } catch (e) {
+      showToast(String(e.message || e), true);
+    } finally {
+      setAtrSaving(false);
+    }
+  };
+
   const handleMessage = (msg) => {
     switch (msg.type) {
       case 'tick':
         setStatus(msg.status);
+        if (msg.status?.atr) {
+          setAtrInfo(msg.status.atr);
+        }
         if (msg.status?.topstep_session) {
           setTopstepSession(msg.status.topstep_session);
         }
@@ -174,6 +371,27 @@ function App() {
       case 'runner_update':
         if (msg.status) {
           setStatus(msg.status);
+        }
+        if (msg.message) {
+          showToast(msg.message, msg.success === false);
+        }
+        break;
+      case 'atr_lookback':
+        if (msg.status) {
+          setStatus(msg.status);
+          if (msg.status.atr) setAtrInfo(msg.status.atr);
+        }
+        if (msg.atr_pts !== undefined) {
+          setAtrInfo((prev) => ({
+            ...(prev || {}),
+            manual_pts: msg.atr_pts,
+            lookback_pts: msg.atr_pts,
+            tp1_pts: msg.tp1_pts,
+            source: msg.atr_pts == null ? 'none' : 'manual',
+            warm: msg.tp1_pts != null,
+          }));
+          if (msg.atr_pts == null) setAtrInput('');
+          else setAtrInput(String(msg.atr_pts));
         }
         if (msg.message) {
           showToast(msg.message, msg.success === false);
@@ -314,7 +532,12 @@ function App() {
         <div className="brand">
           <h1>Dillybar's Value Area Trade Bot</h1>
           <p>
-            MNQ value-area · times in Eastern · entries 10:15–15:00 ET · flatten by 16:00 ET
+            {(instrumentInfo?.instrument || instrument || 'mnq').toUpperCase()}
+            {enableMode === 'both' ? ' (+both on)' : ''}{' '}
+            value-area · times in Eastern · entries 10:15–15:00 ET · flatten by 16:00 ET
+            {instrumentInfo
+              ? ` · stop ${Number(instrumentInfo.stop_pts).toFixed(0)}pt · push ${Number(instrumentInfo.push_pts).toFixed(0)}pt · $${Number(instrumentInfo.stop_risk_dollars || instrumentInfo.target_risk_dollars || 0).toFixed(0)} risk (${Number(instrumentInfo.lots) || '—'} lots)`
+              : ''}
           </p>
         </div>
         <div className="status-pills">
@@ -354,6 +577,89 @@ function App() {
 
       <section className="panel controls">
         <div className="mode-block">
+          <div className="mode-switch" role="group" aria-label="Enabled instruments">
+            {[
+              { id: 'mnq', label: 'MNQ', title: 'Enable MNQ only' },
+              { id: 'mes', label: 'MES', title: 'Enable MES only' },
+              { id: 'both', label: 'Both', title: 'Enable MNQ and MES' },
+            ].map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className={`mode-btn ${enableMode === opt.id ? 'active' : ''}`}
+                disabled={running || instrumentBusy}
+                onClick={() => setEnableMode(opt.id)}
+                title={opt.title}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          {enableMode === 'both' && (
+            <div className="mode-switch" role="group" aria-label="Active instrument">
+              {[
+                { id: 'mnq', label: 'Trade MNQ' },
+                { id: 'mes', label: 'Trade MES' },
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`mode-btn ${instrument === opt.id ? 'active' : ''}`}
+                  disabled={running || instrumentBusy}
+                  onClick={() => switchInstrument(opt.id)}
+                  title={
+                    opt.id === 'mes'
+                      ? 'Dollar-matched MES: 24pt stop, +10pt push, $1.25/tick'
+                      : 'MNQ champion: 60pt stop, +25pt push, $0.50/tick'
+                  }
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <label
+            className="size-scale-field"
+            title="Dollar stop-risk ladder (instrument-specific). MES floor is lower than MNQ. Lots are derived from stop × $/pt."
+          >
+            <span className="size-scale-label">
+              Risk $
+              {Number(
+                instrumentInfo?.target_risk_dollars ??
+                  instrumentInfo?.stop_risk_dollars ??
+                  (instrument === 'mes' ? [60, 120, 240, 480] : [120, 240, 480, 720])[
+                    sizeScale - 1
+                  ]
+              ).toFixed(0)}{' '}
+              · {Number(instrumentInfo?.lots ?? '—')} lots
+              {Number(instrumentInfo?.runner_lots) > 0
+                ? ` (${Number(instrumentInfo.tp1_lots)}@TP1 + ${Number(instrumentInfo.runner_lots)} runner)`
+                : ' (1@TP1)'}
+            </span>
+            <input
+              className="runner-slider size-scale-slider"
+              type="range"
+              min={1}
+              max={4}
+              step={1}
+              value={sizeScale}
+              disabled={running || instrumentBusy}
+              onChange={(e) => changeSizeScale(e.target.value)}
+            />
+            <div className="size-scale-ticks" aria-hidden="true">
+              {(
+                instrumentInfo?.risk_steps_dollars ||
+                (instrument === 'mes'
+                  ? [60, 120, 240, 480]
+                  : [120, 240, 480, 720])
+              ).map((d) => (
+                <span key={d}>${Number(d).toFixed(0)}</span>
+              ))}
+            </div>
+          </label>
+
           <div className="mode-switch" role="group" aria-label="Strategy mode">
             {[
               { id: 'test', label: 'Test' },
@@ -420,9 +726,57 @@ function App() {
           )}
           {mode === 'live' && (
             <p className="mode-hint">
-              Seeds today&apos;s VA from history, then streams live MNQ. All session rules are Eastern.
+              Seeds today&apos;s VA from history, then streams live {instrument.toUpperCase()}. All session rules are Eastern.
             </p>
           )}
+
+          <div className="atr-row">
+            <label
+              className="atr-label"
+              title="Mean of prior 5 sessions' ATR(14) on 15-minute RTH bars, in points"
+            >
+              5d ATR (pts)
+              <input
+                type="number"
+                step="0.25"
+                min="0"
+                placeholder="e.g. 55"
+                value={atrInput}
+                onChange={(e) => setAtrInput(e.target.value)}
+                disabled={!connected || atrSaving}
+              />
+            </label>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => saveAtrLookback(false)}
+              disabled={!connected || atrSaving}
+            >
+              {atrSaving ? 'Saving…' : 'Apply'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => saveAtrLookback(true)}
+              disabled={!connected || atrSaving || atrInfo?.manual_pts == null}
+              title="Clear manual override"
+            >
+              Clear
+            </button>
+            <span className="atr-hint">
+              {instrument.toUpperCase()} ATR(14) · 15m RTH · TP1 = 0.75×
+              {atrInfo?.tp1_pts != null
+                ? ` → ${Number(atrInfo.tp1_pts).toFixed(1)} pt`
+                : status?.atr?.tp1_pts != null
+                  ? ` → ${Number(status.atr.tp1_pts).toFixed(1)} pt`
+                  : ' (enter to size TP1)'}
+              {status?.atr?.tp1_dollars != null
+                ? ` ($${Number(status.atr.tp1_dollars).toFixed(0)})`
+                : atrInfo?.tp1_pts != null && instrumentInfo?.tick_value
+                  ? ` ($${(Number(atrInfo.tp1_pts) * 4 * Number(instrumentInfo.tick_value)).toFixed(0)})`
+                  : ''}
+            </span>
+          </div>
         </div>
 
         {!running ? (
@@ -838,6 +1192,7 @@ function RuleIndicators({ status }) {
   const triggerPrice = status.trigger_price;
   const lastPrice = status.last_price;
   const canEnter = !!status.can_enter;
+  const atr = status.atr || {};
 
   let armDetail = 'Waiting for POC cross to arm';
   if (inPosition) {
@@ -854,6 +1209,17 @@ function RuleIndicators({ status }) {
     armed && lastPrice != null && triggerPrice != null
       ? `Last ${lastPrice.toFixed(2)} · trigger ${triggerPrice.toFixed(2)}`
       : null;
+
+  const tp1Label =
+    atr.tp1_pts != null ? `TP1 ${Number(atr.tp1_pts).toFixed(1)} pt` : 'TP1 —';
+  const atrSource =
+    atr.source === 'manual'
+      ? 'manual'
+      : atr.source === 'history'
+        ? 'auto history'
+        : atr.source === 'static'
+          ? 'static'
+          : 'need ATR';
 
   return (
     <section className="panel rules-panel">
@@ -872,7 +1238,12 @@ function RuleIndicators({ status }) {
         <RulePill
           label="Entry window"
           on={!!status.entry_window_open}
-          hint="10:15–15:00 ET"
+          hint={
+            status.friday_blocked
+              ? 'Blocked: no Friday entries'
+              : '10:15–15:00 ET'
+          }
+          warn={!!status.friday_blocked}
         />
         <RulePill
           label="RTH"
@@ -896,6 +1267,12 @@ function RuleIndicators({ status }) {
           on={status.poc_distance_ok === true}
           muted={status.poc_distance_ok == null}
           hint="VA line must be ≥30 pts from POC"
+        />
+        <RulePill
+          label={tp1Label}
+          on={!!atr.warm}
+          muted={!atr.warm}
+          hint={`ATR(14) on 15m RTH · mean prior 5 days × 0.75 · ${atrSource}`}
         />
         <RulePill
           label={brokerLabel(status.broker)}
