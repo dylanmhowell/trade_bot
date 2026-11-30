@@ -248,12 +248,17 @@ def trade_from_payload(payload: dict) -> Optional[LiveTrade]:
 
 
 def seed_value_area_from_bars(
-    value_area: DevelopingValueArea, bars: list[dict]
+    value_area: DevelopingValueArea,
+    bars: list[dict],
+    *,
+    end_before: Optional[datetime] = None,
 ) -> tuple[Optional[tuple[int, int, int]], Optional[float], int]:
     """Fold OHLC bars into the developing VA.
 
     Volume is spread across the bar's [low, high] tick range so midday
     restarts approximate a tick volume profile without tick history.
+    If end_before is set, bars at/after that timestamp are skipped (gap fill
+    before stored ticks).
     Returns (profile_tuple_or_None, last_close_price, bars_used).
     """
     profile = None
@@ -278,6 +283,8 @@ def seed_value_area_from_bars(
             low, high = high, low
 
         ts = _parse_timestamp(bar.get("t"))
+        if end_before is not None and ts >= end_before:
+            continue
         value_area.maybe_roll_day(ts)
 
         span = high - low + 1
@@ -294,4 +301,27 @@ def seed_value_area_from_bars(
         last_close = close
         used += 1
 
+    return profile, last_close, used
+
+
+def seed_value_area_from_ticks(
+    value_area: DevelopingValueArea,
+    ts_100ns: np.ndarray,
+    prices: np.ndarray,
+    volumes: np.ndarray,
+) -> tuple[Optional[tuple[int, int, int]], Optional[float], int]:
+    """Fold stored live ticks into the developing VA (exact prints)."""
+    from backtest_va import from_100ns
+
+    profile = None
+    last_close = None
+    used = 0
+    n = len(ts_100ns)
+    for i in range(n):
+        ts = from_100ns(int(ts_100ns[i])).astimezone(EASTERN)
+        value_area.maybe_roll_day(ts)
+        px = int(prices[i])
+        profile = value_area.add(px, int(volumes[i])) or profile
+        last_close = ticks_to_price(px)
+        used += 1
     return profile, last_close, used
