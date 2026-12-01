@@ -1644,9 +1644,17 @@ class TopstepClient:
 
             self.token = data["token"]
 
+            accounts = await self.search_accounts(only_active=True)
+            tradeable = [a for a in accounts if a.get("canTrade", True)]
+            if self.account_id is not None and not any(
+                a.get("id") == self.account_id for a in tradeable
+            ):
+                print(
+                    f"Pinned Topstep account {self.account_id} is not "
+                    "tradeable; switching to an open account"
+                )
+                self.account_id = None
             if self.account_id is None:
-                accounts = await self.search_accounts(only_active=True)
-                tradeable = [a for a in accounts if a.get("canTrade", True)]
                 chosen = (
                     tradeable[0]
                     if tradeable
