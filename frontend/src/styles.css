@@ -314,6 +314,26 @@ button:not(:disabled):hover {
   border: 1px solid var(--border-strong);
 }
 
+.cvd-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.cvd-label {
+  font-size: 0.78rem;
+  color: var(--text-dim);
+  font-weight: 600;
+  margin-right: 4px;
+}
+
+.cvd-row .mode-btn {
+  min-height: 30px;
+  padding: 0 12px;
+}
+
 .rules-panel {
   padding: 16px 18px;
   margin-bottom: 18px;

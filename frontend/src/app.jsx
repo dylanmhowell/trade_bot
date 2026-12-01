@@ -53,6 +53,9 @@ function App() {
   const [sizeScale, setSizeScale] = useState(1);
   const [instrumentInfo, setInstrumentInfo] = useState(null);
   const [instrumentBusy, setInstrumentBusy] = useState(false);
+  const [cvdSlopeFilter, setCvdSlopeFilter] = useState(false);
+  const [cvdDivFilter, setCvdDivFilter] = useState(false);
+  const [cvdBusy, setCvdBusy] = useState(false);
   const wsRef = useRef(null);
   const soundOnRef = useRef(true);
 
@@ -228,10 +231,56 @@ function App() {
     applyInstrumentConfig({ nextScale: next });
   };
 
+  const saveCvdFilters = async ({ slope, div }) => {
+    const nextSlope = slope ?? cvdSlopeFilter;
+    const nextDiv = div ?? cvdDivFilter;
+    setCvdBusy(true);
+    try {
+      const res = await fetch('/api/strategy/cvd', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          slope_filter: nextSlope,
+          div_filter: nextDiv,
+          slope_secs: 300,
+          div_secs: 300,
+        }),
+      });
+      const data = await res.json();
+      if (data.success === false) {
+        showToast(data.error || 'CVD update failed', true);
+        return;
+      }
+      setCvdSlopeFilter(!!data.slope_filter);
+      setCvdDivFilter(!!data.div_filter);
+      if (data.status) setStatus(data.status);
+      const bits = [];
+      if (data.slope_filter) bits.push('5m slope');
+      if (data.div_filter) bits.push('5m div');
+      showToast(
+        bits.length ? `CVD filter on: ${bits.join(' + ')}` : 'CVD filters off'
+      );
+    } catch (e) {
+      showToast(String(e.message || e), true);
+    } finally {
+      setCvdBusy(false);
+    }
+  };
+
   useEffect(() => {
     if (!connected) return undefined;
     let cancelled = false;
     (async () => {
+      try {
+        const cvdRes = await fetch('/api/strategy/cvd');
+        const cvdData = await cvdRes.json();
+        if (!cancelled && cvdData.success !== false) {
+          setCvdSlopeFilter(!!cvdData.slope_filter);
+          setCvdDivFilter(!!cvdData.div_filter);
+        }
+      } catch {
+        // Backend may not expose CVD yet
+      }
       try {
         const res = await fetch('/api/strategy/atr-lookback');
         const data = await res.json();
@@ -729,6 +778,49 @@ function App() {
               Seeds today&apos;s VA from history, then streams live {instrument.toUpperCase()}. All session rules are Eastern.
             </p>
           )}
+
+          <div className="cvd-row" role="group" aria-label="CVD entry filters">
+            <span className="cvd-label">CVD filters (5m)</span>
+            <button
+              type="button"
+              className={`mode-btn ${cvdSlopeFilter ? 'active' : ''}`}
+              disabled={!connected || cvdBusy}
+              onClick={() =>
+                saveCvdFilters({ slope: !cvdSlopeFilter, div: cvdDivFilter })
+              }
+              title="Require CVD slope aligned with trade direction over 5 minutes"
+            >
+              Slope
+            </button>
+            <button
+              type="button"
+              className={`mode-btn ${cvdDivFilter ? 'active' : ''}`}
+              disabled={!connected || cvdBusy}
+              onClick={() =>
+                saveCvdFilters({ slope: cvdSlopeFilter, div: !cvdDivFilter })
+              }
+              title="Require supportive CVD swing divergence over 5 minutes"
+            >
+              Div
+            </button>
+            <span className="atr-hint">
+              {status?.cvd
+                ? `samples ${status.cvd.samples || 0}${
+                    status.cvd.slope_aligned == null
+                      ? ''
+                      : status.cvd.slope_aligned
+                        ? ' · slope+'
+                        : ' · slope−'
+                  }${
+                    status.cvd.swing_div === 1
+                      ? ' · div+'
+                      : status.cvd.swing_div === -1
+                        ? ' · div−'
+                        : ''
+                  }`
+                : 'Lee-Ready from live bid/ask + prints'}
+            </span>
+          </div>
 
           <div className="atr-row">
             <label
@@ -1273,6 +1365,32 @@ function RuleIndicators({ status }) {
           on={!!atr.warm}
           muted={!atr.warm}
           hint={`ATR(14) on 15m RTH · mean prior 5 days × 0.75 · ${atrSource}`}
+        />
+        <RulePill
+          label={
+            status.cvd?.slope_filter || status.cvd?.div_filter
+              ? `CVD ${[
+                  status.cvd.slope_filter ? 'slope' : null,
+                  status.cvd.div_filter ? 'div' : null,
+                ]
+                  .filter(Boolean)
+                  .join('+')}`
+              : 'CVD'
+          }
+          on={
+            !(status.cvd?.slope_filter || status.cvd?.div_filter) ||
+            status.cvd?.ok === true
+          }
+          muted={!(status.cvd?.slope_filter || status.cvd?.div_filter)}
+          warn={
+            (status.cvd?.slope_filter || status.cvd?.div_filter) &&
+            status.cvd?.ok === false
+          }
+          hint={
+            status.cvd?.slope_filter || status.cvd?.div_filter
+              ? `${status.cvd.reason || ''} · samples ${status.cvd.samples || 0}`
+              : 'Optional 5m CVD slope / divergence entry filter'
+          }
         />
         <RulePill
           label={brokerLabel(status.broker)}
