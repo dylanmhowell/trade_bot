@@ -52,6 +52,10 @@ Append prints to `output/live/ticks/{instrument}/{day}.bin`. On live start, rebu
 **Live value area starts at 09:30 ET. Tick files may include the full clock.**
 Supersedes the RTH-only persistence part of #8. Starting the bot before the cash open must not fold pre-market prints into POC/VAH/VAL. `_process_live_trade` updates the developing profile only from 09:30–16:00 ET; a restart still seeds from that same window. Every print, including outside RTH, is still appended to the live tick store so later backtests can use the overnight tape.
 
+| 10 | 2026-12-01 |
+**Live max drawdown follows the Topstep combine, not the intraday peak.**
+The dashboard number is the worst gap between account equity (cash plus open P&L) and max(starting balance, highest prior end-of-day close). A profitable tick today does not raise that basis; the basis moves only after a daily close. Replay and backtests still use their own session peak-to-trough.
+
 ---
 
 ## Proposed, awaiting review

@@ -946,6 +946,11 @@ function App() {
             />
             <StatusCard
               title="Max drawdown"
+              hint={
+                status.drawdown?.basis != null
+                  ? `From $${Number(status.drawdown.basis).toFixed(0)} · starting balance or highest daily close. Intraday peaks do not raise it.`
+                  : 'Session peak to trough'
+              }
               value={`-$${Number(status.max_drawdown || 0).toFixed(2)}`}
               color={(status.max_drawdown || 0) > 0 ? 'var(--red)' : 'var(--text-dim)'}
             />
@@ -1068,9 +1073,9 @@ function App() {
   );
 }
 
-function StatusCard({ title, value, color = 'var(--text)' }) {
+function StatusCard({ title, value, color = 'var(--text)', hint }) {
   return (
-    <div className="stat-card" style={{ '--card-accent': color }}>
+    <div className="stat-card" style={{ '--card-accent': color }} title={hint}>
       <div className="stat-label">{title}</div>
       <div className="stat-value" style={{ color }}>
         {value}
