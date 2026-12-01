@@ -783,7 +783,7 @@ def simulate(timestamps, prices, poc, vah, val_area, day_ids,
     trades = np.full((MAX_TRADES, STAT0 + 6), -1, np.int64)
     summary = np.zeros(8, np.int64)
 
-    tc, cash, peak, dd, min_eq = 0, 0, 0, 0, 0
+    tc, cash, peak, dd, min_eq, min_cash = 0, 0, 0, 0, 0, 0
     position, entry, entry_time = 0, 0, 0
     tp1_hit, best_price, be_poc_armed = 0, 0, 0
 
@@ -1112,6 +1112,9 @@ def simulate(timestamps, prices, poc, vah, val_area, day_ids,
             dd = peak - eq
         if eq < min_eq:
             min_eq = eq
+        # Realized only: hole below the cash balance at the start of the day.
+        if cash < min_cash:
+            min_cash = cash
 
     # ---- end-of-file force close ----
     if position != 0:
@@ -1141,7 +1144,10 @@ def simulate(timestamps, prices, poc, vah, val_area, day_ids,
         else:
             summary[1] += 1
 
+    if cash < min_cash:
+        min_cash = cash
     summary[0], summary[3], summary[4], summary[5] = tc, cash, dd, min_eq
+    summary[6] = -min_cash
     return trades[:tc], summary
 
 
@@ -1193,20 +1199,30 @@ def analyze_prop_firm(
     cum_pnl = 0
     best_eod = 0
     max_eod_dd = 0
+    max_close_dd = 0
     max_daily_dd = 0
+    max_day_start_dd = 0
     worst_day = 0
     curve = []
 
-    for day, dnet, intraday_dd, min_eq in days:
+    for row in days:
+        day, dnet, intraday_dd, min_eq = row[0], row[1], row[2], row[3]
+        realized_dd = row[4] if len(row) > 4 else 0
         intraday_low = cum_pnl + min_eq
+        realized_low = cum_pnl - realized_dd
         max_eod_dd = max(max_eod_dd, best_eod - intraday_low)
+        max_close_dd = max(max_close_dd, best_eod - realized_low)
         max_daily_dd = max(max_daily_dd, intraday_dd)
+        max_day_start_dd = max(max_day_start_dd, realized_dd)
         worst_day = min(worst_day, dnet)
 
         cum_pnl += dnet
         best_eod = max(best_eod, cum_pnl)
         max_eod_dd = max(max_eod_dd, best_eod - cum_pnl)
-        curve.append((day, dnet, cum_pnl, best_eod, best_eod - intraday_low))
+        max_close_dd = max(max_close_dd, best_eod - cum_pnl)
+        curve.append((
+            day, dnet, cum_pnl, best_eod, best_eod - intraday_low, realized_dd,
+        ))
 
     def mll_floor(hwm):
         if cap_floor_at_zero:
@@ -1215,7 +1231,8 @@ def analyze_prop_firm(
 
     def run_eval(start_idx):
         bal, hwm = 0, 0
-        for step, (_, dnet, _, min_eq) in enumerate(days[start_idx:], 1):
+        for step, row in enumerate(days[start_idx:], 1):
+            dnet, min_eq = row[1], row[3]
             floor = mll_floor(hwm)
             if bal + min_eq <= floor:
                 return "FAIL", step
@@ -1232,6 +1249,7 @@ def analyze_prop_firm(
     if not days:
         return {
             "max_daily_dd": 0, "worst_day": 0, "max_eod_dd": 0,
+            "max_close_dd": 0, "max_day_start_dd": 0,
             "eval_d1": "OPEN(0d)", "pass_rate": None, "curve": [],
         }
 
@@ -1256,6 +1274,8 @@ def analyze_prop_firm(
         "max_daily_dd": round(max_daily_dd / 100, 2),
         "worst_day": round(worst_day / 100, 2),
         "max_eod_dd": round(max_eod_dd / 100, 2),
+        "max_close_dd": round(max_close_dd / 100, 2),
+        "max_day_start_dd": round(max_day_start_dd / 100, 2),
         "eval_d1": f"{d1_status}({d1_days}d)",
         "pass_rate": pass_rate,
         "curve": curve,
@@ -1560,7 +1580,9 @@ def main():
                         b["loss_cents"] += -net
                 b["net"] += dnet
                 b["dd"] = max(b["dd"], int(summary[4]))
-                b["days"].append((day, dnet, int(summary[4]), int(summary[5])))
+                b["days"].append((
+                    day, dnet, int(summary[4]), int(summary[5]), int(summary[6]),
+                ))
         if day_atr > 0:
             atr_history.append(day_atr)
         print(f"[{si}/{len(sel)}] {day}", flush=True)
@@ -1571,13 +1593,14 @@ def main():
         n = b["trades"]
         name, fill = key.split("|")
         pf = analyze_prop_firm(b["days"], mode=args.prop)
-        for day, dnet, cum_pnl, best_eod, eod_dd in pf["curve"]:
+        for day, dnet, cum_pnl, best_eod, eod_dd, day_start_dd in pf["curve"]:
             equity_rows.append(dict(
                 variant=name, fill=fill, date=day,
                 day_pnl=round(dnet / 100, 2),
                 cum_pnl=round(cum_pnl / 100, 2),
                 best_eod=round(best_eod / 100, 2),
                 eod_dd=round(eod_dd / 100, 2),
+                day_start_dd=round(day_start_dd / 100, 2),
             ))
         if n == 0:
             rows.append(dict(
@@ -1585,6 +1608,7 @@ def main():
                 win_rate=None, avg_win=None, avg_loss=None,
                 expectancy=None, profit_factor=None,
                 max_daily_dd=0, worst_day=0, max_eod_dd=0,
+                max_close_dd=0, max_day_start_dd=0,
                 eval_d1=pf["eval_d1"], pass_rate=None,
             ))
             continue
@@ -1603,6 +1627,8 @@ def main():
             max_daily_dd=pf["max_daily_dd"],
             worst_day=pf["worst_day"],
             max_eod_dd=pf["max_eod_dd"],
+            max_close_dd=pf["max_close_dd"],
+            max_day_start_dd=pf["max_day_start_dd"],
             eval_d1=pf["eval_d1"],
             pass_rate=pf["pass_rate"],
         ))
@@ -1610,7 +1636,8 @@ def main():
     cols = [
         "variant", "fill", "trades", "net_dollars", "win_rate",
         "avg_win", "avg_loss", "expectancy", "profit_factor",
-        "max_daily_dd", "worst_day", "max_eod_dd", "eval_d1", "pass_rate",
+        "max_daily_dd", "worst_day", "max_eod_dd",
+        "max_close_dd", "max_day_start_dd", "eval_d1", "pass_rate",
     ]
     with (args.out / "sweep_summary.csv").open("w", newline="") as f:
         wr = csv.DictWriter(f, fieldnames=cols)
@@ -1618,7 +1645,7 @@ def main():
         wr.writerows(rows)
 
     eq_cols = ["variant", "fill", "date", "day_pnl", "cum_pnl",
-               "best_eod", "eod_dd"]
+               "best_eod", "eod_dd", "day_start_dd"]
     with (args.out / "daily_equity.csv").open("w", newline="") as f:
         wr = csv.DictWriter(f, fieldnames=eq_cols)
         wr.writeheader()

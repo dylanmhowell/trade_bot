@@ -945,14 +945,24 @@ function App() {
               color={(status.daily_pnl || 0) >= 0 ? 'var(--green)' : 'var(--red)'}
             />
             <StatusCard
-              title="Max drawdown"
+              title="Day drawdown"
               hint={
-                status.drawdown?.basis != null
-                  ? `From $${Number(status.drawdown.basis).toFixed(0)} · starting balance or highest daily close. Intraday peaks do not raise it.`
-                  : 'Session peak to trough'
+                status.drawdown?.day_open != null
+                  ? `Worst realized drop from today's open $${Number(status.drawdown.day_open).toFixed(0)}. Open P&L is not included.`
+                  : 'Worst realized drop from the cash balance at the start of the day'
               }
               value={`-$${Number(status.max_drawdown || 0).toFixed(2)}`}
               color={(status.max_drawdown || 0) > 0 ? 'var(--red)' : 'var(--text-dim)'}
+            />
+            <StatusCard
+              title="Prior close"
+              hint={
+                status.drawdown?.basis != null
+                  ? `Worst realized gap versus $${Number(status.drawdown.basis).toFixed(0)}, the starting balance or highest prior daily close.`
+                  : 'Realized drawdown from the highest prior daily close'
+              }
+              value={`-$${Number(status.close_drawdown || 0).toFixed(2)}`}
+              color={(status.close_drawdown || 0) > 0 ? 'var(--red)' : 'var(--text-dim)'}
             />
             <StatusCard title="Daily trades" value={status.daily_trades} />
             <StatusCard
