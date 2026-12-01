@@ -1,4 +1,7 @@
-"""Append-only live RTH tick store for VA rebuild and later backtests.
+"""Append-only live tick store for VA rebuild and later backtests.
+
+Prints outside 09:30–16:00 ET are kept in the file. Value-area seeding
+loads only the cash-session window.
 
 Binary record layout (little-endian, 16 bytes):
   int64  ts_100ns

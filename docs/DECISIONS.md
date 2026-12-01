@@ -48,6 +48,10 @@ Same pattern as a friend project log: numbered decided items with date + why, pl
 **Persist live RTH ticks and prefer them when reseeding VA.**
 Append prints to `output/live/ticks/{instrument}/{day}.bin`. On live start, rebuild VA from stored ticks first; use Topstep 1s/1m bars only for the gap before the first stored tick (or the full open→now window if no file). Same store exports to session `.npz` for backtests (`python live_tick_store.py export --day …`). Avoids losing tick-accurate VA across Cursor/API restarts mid-session.
 
+| 9 | 2026-12-01 |
+**Live value area starts at 09:30 ET. Tick files may include the full clock.**
+Supersedes the RTH-only persistence part of #8. Starting the bot before the cash open must not fold pre-market prints into POC/VAH/VAL. `_process_live_trade` updates the developing profile only from 09:30–16:00 ET; a restart still seeds from that same window. Every print, including outside RTH, is still appended to the live tick store so later backtests can use the overnight tape.
+
 ---
 
 ## Proposed, awaiting review

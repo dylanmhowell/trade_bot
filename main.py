@@ -24,7 +24,7 @@ from instruments import champion_params, lots_for_dollar_scale, price_window
 from live_log import LiveDiagLog
 from sweep import rth_profile_for_session as sweep_rth_profile
 from sweep import timestamp_100ns
-from live_tick_store import LiveTickStore, load_ticks, tick_coverage
+from live_tick_store import LiveTickStore, load_ticks
 from topstep_live import (
     DevelopingValueArea,
     TopstepMarketHub,
@@ -3484,11 +3484,11 @@ class ConnectionManager:
         if not trade or not self.engine:
             return
 
-        # Always persist RTH prints so a restart can rebuild from ticks.
+        # Save every print, including outside RTH, for later backtests.
+        # The developing value area is cash-session only (09:30–16:00 ET).
         t = trade.timestamp.astimezone(EASTERN).time()
         is_rth = RTH_START <= t < RTH_END
-        if is_rth:
-            self._append_live_tick(trade)
+        self._append_live_tick(trade)
 
         # Ignore strategy/VA updates until history seeding finishes
         if not self.engine.entries_enabled and not getattr(
@@ -3496,13 +3496,14 @@ class ConnectionManager:
         ):
             return
 
-        self.value_area.maybe_roll_day(trade.timestamp)
-        profile = self.value_area.add(trade.price_ticks, trade.volume)
-        if profile:
-            poc, vah, val = profile
-            self.engine.update_profile(
-                poc=poc, vah=vah, val=val, ts=trade.timestamp
-            )
+        if is_rth:
+            self.value_area.maybe_roll_day(trade.timestamp)
+            profile = self.value_area.add(trade.price_ticks, trade.volume)
+            if profile:
+                poc, vah, val = profile
+                self.engine.update_profile(
+                    poc=poc, vah=vah, val=val, ts=trade.timestamp
+                )
 
         actions = self.engine.on_tick(
             trade.price_ticks,
@@ -3530,12 +3531,14 @@ class ConnectionManager:
                 "reason": "before_rth",
                 "bars": 0,
                 "ticks": 0,
-                "message": "Before RTH open — VA will build from live trades",
+                "message": (
+                    "Before 09:30 ET — value area starts at the open "
+                    "from live RTH trades"
+                ),
             }
 
         open_100ns = timestamp_100ns(rth_open)
         end_100ns = timestamp_100ns(end)
-        cov = tick_coverage(INSTRUMENT, day_s)
         ts_arr, px_arr, vol_arr = load_ticks(
             INSTRUMENT,
             day_s,
@@ -3548,7 +3551,7 @@ class ConnectionManager:
             "message": (
                 f"Seeding value area {rth_open.strftime('%H:%M')}→"
                 f"{end.strftime('%H:%M')} ET "
-                f"({cov.get('n', 0):,} stored ticks)…"
+                f"({len(ts_arr):,} stored RTH ticks)…"
             ),
         })
 
