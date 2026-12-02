@@ -53,12 +53,16 @@ Append prints to `output/live/ticks/{instrument}/{day}.bin`. On live start, rebu
 Supersedes the RTH-only persistence part of #8. Starting the bot before the cash open must not fold pre-market prints into POC/VAH/VAL. `_process_live_trade` updates the developing profile only from 09:30–16:00 ET; a restart still seeds from that same window. Every print, including outside RTH, is still appended to the live tick store so later backtests can use the overnight tape.
 
 | 10 | 2026-12-01 |
+**Auto-start live mode at 7:15 local (9:15 ET) every day the PC is already on.**
+A Windows task runs `start_live_day.py`, which launches `main.py` if port 8000 is down and then POSTs live start. It does not wake the machine. ATR and the rest of the live defaults stay whatever is already configured (manual ATR file included). Friday still blocks new entries via the existing no-Friday rule.
+
+| 11 | 2026-12-01 |
 **Live max drawdown follows the Topstep combine, not the intraday peak.**
 The dashboard number is the worst gap between account equity (cash plus open P&L) and max(starting balance, highest prior end-of-day close). A profitable tick today does not raise that basis; the basis moves only after a daily close. Replay and backtests still use their own session peak-to-trough.
 
-| 11 | 2026-12-01 |
+| 12 | 2026-12-01 |
 **Two realized drawdowns: day-open, and highest prior close.**
-Supersedes the single equity figure in #10. While trading, "Day drawdown" is the worst drop in account cash from the balance at the start of that day. Open P&L does not count. "Prior close" is the worst cash gap versus max(starting balance, highest prior end-of-day close). Sweeps report the same pair as `max_day_start_dd` and `max_close_dd`. The older intraday peak-to-trough stays in `max_daily_dd` / `max_eod_dd`.
+Supersedes the single equity figure in #11. While trading, "Day drawdown" is the worst drop in account cash from the balance at the start of that day. Open P&L does not count. "Prior close" is the worst cash gap versus max(starting balance, highest prior end-of-day close). Sweeps report the same pair as `max_day_start_dd` and `max_close_dd`. The older intraday peak-to-trough stays in `max_daily_dd` / `max_eod_dd`.
 
 ---
 

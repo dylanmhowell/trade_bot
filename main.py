@@ -274,6 +274,13 @@ class InstrumentRequest(BaseModel):
     size_scale: Optional[int] = None  # 1–4× base 2-lot risk
 
 
+class StartStrategyRequest(BaseModel):
+    """Start test, replay, or live. Defaults match the dashboard live button."""
+    mode: str = "live"
+    session_date: Optional[str] = None
+    speed: Union[str, float] = 50
+
+
 class State(Enum):
     FLAT = "flat"
     ARMED_SHORT = "armed_short"  # Below VAH, waiting for cross up through VAH
@@ -4223,6 +4230,21 @@ async def get_sessions(instrument: Optional[str] = None):
         "sessions": sessions,
         "champion": instrument_status(),
     }
+
+
+@app.post("/api/strategy/start")
+async def start_strategy_http(payload: StartStrategyRequest):
+    """Start the engine. Live uses the current ATR file and other defaults."""
+    try:
+        await manager.start_strategy(
+            mode=payload.mode,
+            session_date=payload.session_date,
+            speed=payload.speed,
+        )
+        return {"success": True, "mode": payload.mode}
+    except Exception as e:
+        manager.running = False
+        return {"success": False, "error": str(e)}
 
 
 @app.get("/api/strategy/instrument")
