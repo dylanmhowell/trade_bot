@@ -2137,6 +2137,33 @@ def combine_balance_marks(
     return best, day_open
 
 
+def topstep_day_realized(trades: list[dict], day) -> float:
+    """Realized account P&L for one Eastern date from Topstep fills.
+
+    Closing fills carry profitAndLoss. Fees and commissions are on every
+    fill, including entries, and are part of the cash result.
+    """
+    total = 0.0
+    for trade in trades:
+        if trade.get("voided"):
+            continue
+        stamp = trade.get("creationTimestamp")
+        if not stamp:
+            continue
+        ts = datetime.fromisoformat(stamp)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        if ts.astimezone(EASTERN).date() != day:
+            continue
+        pnl = trade.get("profitAndLoss")
+        fees = float(trade.get("fees") or 0.0)
+        comm = float(trade.get("commissions") or 0.0)
+        if pnl is not None:
+            total += float(pnl)
+        total -= fees + comm
+    return total
+
+
 def _broker_signed_size(position: Optional[dict]) -> int:
     """Map Topstep position type/size to signed contracts (long +, short -)."""
     if not position:
@@ -2317,6 +2344,8 @@ class ConnectionManager:
         self._dd_close_max: float = 0.0
         self._dd_day_max: float = 0.0
         self._dd_max_day = None
+        self._topstep_day_pnl: Optional[float] = None
+        self._topstep_day_pnl_day = None
 
     def _clear_working_exits(self):
         self.working_exits = {"tp1": None, "opp": None, "stop": None}
@@ -2444,7 +2473,17 @@ class ConnectionManager:
             "stop": self.working_exits.get("stop"),
         }
         self._apply_combine_drawdown(status)
+        self._apply_topstep_day_pnl(status)
         return status
+
+    def _apply_topstep_day_pnl(self, status: dict) -> None:
+        """Show today's Topstep cash P&L after a restart clears the engine."""
+        if self.mode != "live" or self._topstep_day_pnl is None:
+            return
+        unreal = float(status.get("unrealized_pnl") or 0.0)
+        status["realized_pnl"] = round(self._topstep_day_pnl, 2)
+        status["daily_pnl"] = round(self._topstep_day_pnl + unreal, 2)
+        status["pnl_source"] = "topstep"
 
     def _apply_combine_drawdown(self, status: dict) -> None:
         """Realized drawdowns: from today's open, and from the prior-close high."""
@@ -2504,6 +2543,26 @@ class ConnectionManager:
         except Exception as e:
             if self.diag:
                 self.diag.info("combine_dd_error", error=str(e))
+
+    async def refresh_topstep_day_pnl(self) -> None:
+        """Pull today's realized P&L from Topstep fills."""
+        if not self.topstep or self.mode != "live":
+            return
+        try:
+            today = datetime.now(EASTERN).date()
+            start = datetime.combine(today, clock(0, 0), tzinfo=EASTERN)
+            trades = await self.topstep.search_trades(start)
+            self._topstep_day_pnl = topstep_day_realized(trades, today)
+            self._topstep_day_pnl_day = today
+            if self.diag:
+                self.diag.info(
+                    "topstep_day_pnl",
+                    pnl=round(self._topstep_day_pnl, 2),
+                    fills=len(trades),
+                )
+        except Exception as e:
+            if self.diag:
+                self.diag.info("topstep_day_pnl_error", error=str(e))
 
     async def cancel_working_and_open_orders(
         self, reason: str = "cleanup"
@@ -3053,6 +3112,7 @@ class ConnectionManager:
         }
         self._last_broker_sync = asyncio.get_running_loop().time()
         await self.refresh_combine_basis()
+        await self.refresh_topstep_day_pnl()
 
         if self.diag:
             self.diag.info(
@@ -3895,6 +3955,7 @@ class ConnectionManager:
 
         self._live_seed_done = True
         self.engine.entries_enabled = True
+        await self.refresh_topstep_day_pnl()
         if self.diag:
             self.diag.info(
                 "entries_enabled",
