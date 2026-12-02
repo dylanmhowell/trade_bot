@@ -2040,14 +2040,7 @@ class TopstepClient:
             return {"action": "exit", "broker": result, "mode": "closeContract"}
 
         result = await self.partial_close_contract(contract_id, size=size)
-        if not result.get("success"):
-            fallback = await self.close_contract(contract_id)
-            return {
-                "action": "exit",
-                "broker": fallback,
-                "mode": "closeContract_fallback",
-                "partial": result,
-            }
+        # A failed scale-out must not flatten the runner that is still working.
         return {"action": "exit", "broker": result, "mode": "partialClose"}
 
     async def close_all_positions(self) -> dict:
@@ -3492,11 +3485,17 @@ class ConnectionManager:
                             self.working_exits[leg_key] = None
 
                         signed = await self._broker_signed_for_contract()
-                        exit_qty = max(1, int(action.get("quantity") or 1))
-                        if abs(signed) >= exit_qty:
-                            # Limit may not have filled yet — market out leg qty
+                        # Engine already dropped this leg. Only market out
+                        # contracts the resting limit has not taken yet.
+                        engine_open = (
+                            self.engine.open_leg_count() if self.engine else 0
+                        )
+                        extra = abs(signed) - engine_open
+                        if extra > 0:
+                            close_action = dict(action)
+                            close_action["quantity"] = extra
                             result = await self.topstep.execute_strategy_action(
-                                action,
+                                close_action,
                                 contract_id=self.contract_id,
                                 enable_orders=TOPSTEP_ENABLE_ORDERS,
                             )
@@ -3515,6 +3514,13 @@ class ConnectionManager:
                                     await self.sync_broker_position(
                                         reason="after_failed_exit"
                                     )
+                        elif self.diag:
+                            self.diag.info(
+                                "exit_already_filled",
+                                leg=leg_key,
+                                broker_size=abs(signed),
+                                engine_open=engine_open,
+                            )
                         await self.on_single_leg_filled_broker(leg_key)
 
                 if fully_flat:
