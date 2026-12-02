@@ -52,6 +52,10 @@ Append prints to `output/live/ticks/{instrument}/{day}.bin`. On live start, rebu
 **Live value area starts at 09:30 ET. Tick files may include the full clock.**
 Supersedes the RTH-only persistence part of #8. Starting the bot before the cash open must not fold pre-market prints into POC/VAH/VAL. `_process_live_trade` updates the developing profile only from 09:30–16:00 ET; a restart still seeds from that same window. Every print, including outside RTH, is still appended to the live tick store so later backtests can use the overnight tape.
 
+| 10 | 2026-12-01 |
+**Auto-start live mode at 7:15 local (9:15 ET) every day the PC is already on.**
+A Windows task runs `start_live_day.py`, which launches `main.py` if port 8000 is down and then POSTs live start. It does not wake the machine. ATR and the rest of the live defaults stay whatever is already configured (manual ATR file included). Friday still blocks new entries via the existing no-Friday rule.
+
 ---
 
 ## Proposed, awaiting review
