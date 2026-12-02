@@ -56,6 +56,10 @@ Supersedes the RTH-only persistence part of #8. Starting the bot before the cash
 **Auto-start live mode at 7:15 local (9:15 ET) every day the PC is already on.**
 A Windows task runs `start_live_day.py`, which launches `main.py` if port 8000 is down and then POSTs live start. It does not wake the machine. ATR and the rest of the live defaults stay whatever is already configured (manual ATR file included). Friday still blocks new entries via the existing no-Friday rule.
 
+| 11 | 2026-12-02 |
+**A TP1 scale-out must not market-close the runner.**
+The resting TP1 limit often fills before the engine sends its own partial close. Closing whenever the broker still has at least one contract then flattens the runner. After the engine has booked the leg, market out only the contracts still open above the engine's remaining size. A failed partial close does not fall back to closing the whole position.
+
 ---
 
 ## Proposed, awaiting review
