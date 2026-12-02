@@ -941,6 +941,11 @@ function App() {
             />
             <StatusCard
               title="Daily P&L"
+              hint={
+                status.pnl_source === 'topstep'
+                  ? "Today's Topstep fills, net of fees and commissions, plus open P&L"
+                  : 'Engine realized P&L plus open P&L'
+              }
               value={`$${Number(status.daily_pnl || 0).toFixed(2)}`}
               color={(status.daily_pnl || 0) >= 0 ? 'var(--green)' : 'var(--red)'}
             />

@@ -67,6 +67,10 @@ The dashboard number is the worst gap between account equity (cash plus open P&L
 **Two realized drawdowns: day-open, and highest prior close.**
 Supersedes the single equity figure in #11. While trading, "Day drawdown" is the worst drop in account cash from the balance at the start of that day. Open P&L does not count. "Prior close" is the worst cash gap versus max(starting balance, highest prior end-of-day close). Sweeps report the same pair as `max_day_start_dd` and `max_close_dd`. The older intraday peak-to-trough stays in `max_daily_dd` / `max_eod_dd`.
 
+| 14 | 2026-12-02 |
+**Live daily P&L comes from today's Topstep fills.**
+The engine's daily total starts at zero on every process start, so a restart hid trades already closed at the broker. While live, the card is today's Topstep profitAndLoss minus fees and commissions, plus the engine's open P&L. Replay still uses the engine total.
+
 ---
 
 ## Proposed, awaiting review
