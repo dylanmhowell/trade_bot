@@ -1,0 +1,13 @@
+---
+description: Open a GitHub pull request for every fix or feature
+alwaysApply: true
+---
+
+# Pull requests
+
+Ship fixes and features through a pull request against `main`. Do not commit them directly on `main`.
+
+- Branch from current `origin/main`, commit, push the branch, then `gh pr create`.
+- Put the PR URL in the reply.
+- Leave a running live session alone unless the user asked to restart it. Say that the PR applies on the next start.
+- If `gh` is missing or `gh pr create` fails authentication, stop. Tell the user the push result and that they need `gh auth login`. Do not read tokens from the environment, git credential helpers, or config files.
