@@ -59,6 +59,13 @@ A Windows task runs `start_live_day.py`, which launches `main.py` if port 8000 i
 | 11 | 2026-12-02 |
 **A TP1 scale-out must not market-close the runner.**
 The resting TP1 limit often fills before the engine sends its own partial close. Closing whenever the broker still has at least one contract then flattens the runner. After the engine has booked the leg, market out only the contracts still open above the engine's remaining size. A failed partial close does not fall back to closing the whole position.
+| 12 | 2026-12-01 |
+**Live max drawdown follows the Topstep combine, not the intraday peak.**
+The dashboard number is the worst gap between account equity (cash plus open P&L) and max(starting balance, highest prior end-of-day close). A profitable tick today does not raise that basis; the basis moves only after a daily close. Replay and backtests still use their own session peak-to-trough.
+
+| 13 | 2026-12-01 |
+**Two realized drawdowns: day-open, and highest prior close.**
+Supersedes the single equity figure in #11. While trading, "Day drawdown" is the worst drop in account cash from the balance at the start of that day. Open P&L does not count. "Prior close" is the worst cash gap versus max(starting balance, highest prior end-of-day close). Sweeps report the same pair as `max_day_start_dd` and `max_close_dd`. The older intraday peak-to-trough stays in `max_daily_dd` / `max_eod_dd`.
 
 ---
 

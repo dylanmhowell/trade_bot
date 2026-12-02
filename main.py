@@ -2084,6 +2084,59 @@ class TopstepClient:
 # Connection Manager
 # ============================================================================
 
+def combine_start_balance(name: str) -> Optional[float]:
+    """Parse a Topstep combine size from the account name (50KTC… → 50000)."""
+    if not name:
+        return None
+    digits: list[str] = []
+    for ch in name:
+        if ch.isdigit():
+            digits.append(ch)
+        elif digits:
+            break
+    if not digits:
+        return None
+    after = name[len(digits):len(digits) + 1]
+    if after in ("K", "k"):
+        return float("".join(digits)) * 1000.0
+    return None
+
+
+def combine_balance_marks(
+    trades: list[dict],
+    start_balance: float,
+    today,
+) -> tuple[float, float]:
+    """Return (highest prior close, realized balance at the start of today).
+
+    Today's fills do not move either mark. The prior-close mark is
+    max(starting balance, highest end-of-day close before today).
+    """
+    balance = float(start_balance)
+    best = balance
+    day_open = balance
+    ordered = sorted(trades, key=lambda t: t.get("creationTimestamp") or "")
+    for trade in ordered:
+        if trade.get("voided"):
+            continue
+        stamp = trade.get("creationTimestamp")
+        if not stamp:
+            continue
+        ts = datetime.fromisoformat(stamp)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        day = ts.astimezone(EASTERN).date()
+        pnl = float(trade.get("profitAndLoss") or 0.0)
+        fees = float(trade.get("fees") or 0.0)
+        comm = float(trade.get("commissions") or 0.0)
+        balance += pnl - fees - comm
+        if day < today:
+            day_open = balance
+            if balance > best:
+                best = balance
+    return best, day_open
+
+
 def _broker_signed_size(position: Optional[dict]) -> int:
     """Map Topstep position type/size to signed contracts (long +, short -)."""
     if not position:
@@ -2255,6 +2308,15 @@ class ConnectionManager:
             "opp": None,
             "stop": None,
         }
+        # Topstep combine drawdown: basis is start or highest prior EOD close.
+        self._dd_basis: Optional[float] = None
+        self._dd_day_open: Optional[float] = None
+        self._dd_start: Optional[float] = None
+        self._dd_basis_day = None
+        self._dd_cash: Optional[float] = None
+        self._dd_close_max: float = 0.0
+        self._dd_day_max: float = 0.0
+        self._dd_max_day = None
 
     def _clear_working_exits(self):
         self.working_exits = {"tp1": None, "opp": None, "stop": None}
@@ -2381,7 +2443,67 @@ class ConnectionManager:
             "opp": self.working_exits.get("opp"),
             "stop": self.working_exits.get("stop"),
         }
+        self._apply_combine_drawdown(status)
         return status
+
+    def _apply_combine_drawdown(self, status: dict) -> None:
+        """Realized drawdowns: from today's open, and from the prior-close high."""
+        if (
+            self.mode != "live"
+            or self._dd_basis is None
+            or self._dd_day_open is None
+            or self._dd_cash is None
+        ):
+            return
+        day_dd = max(0.0, self._dd_day_open - self._dd_cash)
+        close_dd = max(0.0, self._dd_basis - self._dd_cash)
+        today = datetime.now(EASTERN).date()
+        if self._dd_max_day != today:
+            self._dd_day_max = 0.0
+            self._dd_close_max = 0.0
+            self._dd_max_day = today
+        if day_dd > self._dd_day_max:
+            self._dd_day_max = day_dd
+        if close_dd > self._dd_close_max:
+            self._dd_close_max = close_dd
+        status["max_drawdown"] = round(self._dd_day_max, 2)
+        status["close_drawdown"] = round(self._dd_close_max, 2)
+        status["drawdown"] = {
+            "day_open": round(self._dd_day_open, 2),
+            "day": round(day_dd, 2),
+            "day_max": round(self._dd_day_max, 2),
+            "basis": round(self._dd_basis, 2),
+            "close": round(close_dd, 2),
+            "close_max": round(self._dd_close_max, 2),
+            "cash": round(self._dd_cash, 2),
+        }
+
+    async def refresh_combine_basis(self) -> None:
+        """Load starting balance and the highest prior daily close."""
+        if not self.topstep or self.mode != "live":
+            return
+        try:
+            acct = await self.topstep.get_account()
+            start = combine_start_balance(str(acct.get("name") or ""))
+            if start is None or acct.get("balance") is None:
+                return
+            today = datetime.now(EASTERN).date()
+            if self._dd_basis is None or self._dd_basis_day != today:
+                trades = await self.topstep.search_trades(
+                    datetime.now(timezone.utc) - timedelta(days=400)
+                )
+                basis, day_open = combine_balance_marks(trades, start, today)
+                self._dd_start = start
+                self._dd_basis = basis
+                self._dd_day_open = day_open
+                self._dd_basis_day = today
+                self._dd_day_max = 0.0
+                self._dd_close_max = 0.0
+                self._dd_max_day = None
+            self._dd_cash = float(acct["balance"])
+        except Exception as e:
+            if self.diag:
+                self.diag.info("combine_dd_error", error=str(e))
 
     async def cancel_working_and_open_orders(
         self, reason: str = "cleanup"
@@ -2930,6 +3052,7 @@ class ConnectionManager:
             "reason": reason,
         }
         self._last_broker_sync = asyncio.get_running_loop().time()
+        await self.refresh_combine_basis()
 
         if self.diag:
             self.diag.info(
