@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import struct
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
@@ -24,7 +25,13 @@ from instruments import champion_params, lots_for_dollar_scale, price_window
 from live_log import LiveDiagLog
 from sweep import rth_profile_for_session as sweep_rth_profile
 from sweep import timestamp_100ns
-from live_tick_store import LiveTickStore, load_ticks
+from live_tick_store import (
+    RECORD_FMT,
+    RECORD_SIZE,
+    LiveTickStore,
+    day_path,
+    load_ticks,
+)
 from topstep_live import (
     DevelopingValueArea,
     TopstepMarketHub,
@@ -95,11 +102,128 @@ SESSIONS_DIR = Path("output/sessions")
 DATASETS_DIR = Path("output/datasets")
 ATR_HISTORY_PATH = Path("output/live/atr_daily.json")
 ATR_MANUAL_PATH = Path("output/live/atr_manual.json")
+PRIOR_SESSION_PATH = Path("output/live/prior_session.json")
+# A print after this is too late to treat as the 09:30 open.
+OPEN_TRUST_END = clock(9, 32)
 ATR_SEED_DIR = Path("output/diag_regime")
 REPLAY_SPEEDS = {"10": 10.0, "50": 50.0, "max": None}
 BROKER_SYNC_INTERVAL_SEC = 5.0
 SESSION_HEALTH_INTERVAL_SEC = 20.0
 SESSION_RECLAIM_COOLDOWN_SEC = 15.0
+
+
+def _read_prior_session() -> Optional[dict]:
+    if not PRIOR_SESSION_PATH.exists():
+        return None
+    try:
+        raw = json.loads(PRIOR_SESSION_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _write_prior_session(payload: dict) -> None:
+    PRIOR_SESSION_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PRIOR_SESSION_PATH.write_text(
+        json.dumps(payload, indent=2),
+        encoding="utf-8",
+    )
+
+
+def _prior_levels(raw: Optional[dict]) -> Optional[dict]:
+    if not raw:
+        return None
+    try:
+        vah = round(float(raw["vah"]), 2)
+        val = round(float(raw["val"]), 2)
+        high = round(float(raw["high"]), 2)
+        low = round(float(raw["low"]), 2)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if min(vah, val, high, low) <= 0 or high < low or vah < val:
+        return None
+    return {"vah": vah, "val": val, "high": high, "low": low}
+
+
+def classify_prior_open(open_px: float, levels: dict) -> str:
+    """Day label from the RTH open versus the prior session's range and value."""
+    if open_px > levels["high"] or open_px < levels["low"]:
+        return "outside_range"
+    if open_px > levels["vah"] or open_px < levels["val"]:
+        return "outside_value"
+    return "inside"
+
+
+def previous_weekday(day):
+    cursor = day - timedelta(days=1)
+    while cursor.weekday() >= 5:
+        cursor -= timedelta(days=1)
+    return cursor
+
+
+def trusted_rth_open(instrument: str, day: str) -> Optional[float]:
+    """First RTH print, only if it landed in the opening two minutes.
+
+    A later first print means the bot missed the open, so that price is not
+    used as the gap reference.
+    """
+    path = day_path(instrument, day)
+    try:
+        if not path.exists() or path.stat().st_size < RECORD_SIZE:
+            return None
+        with path.open("rb") as handle:
+            while True:
+                buf = handle.read(RECORD_SIZE)
+                if len(buf) < RECORD_SIZE:
+                    return None
+                ts, price, _volume = struct.unpack(RECORD_FMT, buf)
+                et = from_100ns(int(ts)).astimezone(EASTERN)
+                if et.date().isoformat() != day:
+                    continue
+                t = et.time()
+                if t < RTH_START:
+                    continue
+                if t >= OPEN_TRUST_END:
+                    return None
+                return round(int(price) / 4.0, 2)
+    except OSError:
+        return None
+
+
+def prior_day_status(
+    today: str,
+    instrument: str,
+    engine_open: Optional[float] = None,
+) -> dict:
+    """Levels describe the prior session. They do not apply on the day they were saved."""
+    raw = _read_prior_session() or {}
+    levels = _prior_levels(raw)
+    session_date = raw.get("session_date") if isinstance(raw.get("session_date"), str) else None
+    source = raw.get("source") if isinstance(raw.get("source"), str) else None
+    view = {
+        "session_date": session_date,
+        "source": source,
+        "vah": None if levels is None else levels["vah"],
+        "val": None if levels is None else levels["val"],
+        "high": None if levels is None else levels["high"],
+        "low": None if levels is None else levels["low"],
+        "open": None,
+        "gap": "unset",
+    }
+    if levels is None or not session_date:
+        return view
+    if session_date >= today:
+        view["gap"] = "saved_for_next"
+        return view
+    open_px = trusted_rth_open(instrument, today)
+    if open_px is None and engine_open is not None:
+        open_px = round(float(engine_open), 2)
+    view["open"] = open_px
+    if open_px is None:
+        view["gap"] = "waiting_open"
+        return view
+    view["gap"] = classify_prior_open(open_px, levels)
+    return view
 
 
 def _apply_size_scale(scale: int) -> None:
@@ -260,6 +384,15 @@ class AtrLookbackRequest(BaseModel):
     atr_pts: Optional[float] = None
 
 
+class PriorSessionRequest(BaseModel):
+    """Yesterday's RTH value area and high/low, in points. clear wipes the file."""
+    vah: Optional[float] = None
+    val: Optional[float] = None
+    high: Optional[float] = None
+    low: Optional[float] = None
+    clear: bool = False
+
+
 class CvdFilterRequest(BaseModel):
     """Toggle CVD slope / divergence entry filters (5m default lookbacks)."""
     slope_filter: Optional[bool] = None
@@ -382,6 +515,10 @@ class KTwoLot60Engine:
         self._atr_prev_close: Optional[int] = None
         self._atr_samples_today: list[int] = []
         self._atr_sample_date: Optional[str] = None
+        self._rth_high: Optional[int] = None
+        self._rth_low: Optional[int] = None
+        self._rth_open: Optional[int] = None
+        self._prior_saved_date: Optional[str] = None
         self._load_atr_history()
         self._load_manual_atr()
 
@@ -415,6 +552,8 @@ class KTwoLot60Engine:
 
         # Update session timing
         self._update_session_state(ts, is_rth)
+        if is_rth:
+            self._note_rth_range(price, ts)
         self._update_atr_bars(price, ts, is_rth)
         if is_rth and volume > 0:
             self.cvd.add(
@@ -508,6 +647,9 @@ class KTwoLot60Engine:
             if self.session_date:
                 self._finalize_day_atr(self.session_date)
             self.session_date = date
+            self._rth_high = None
+            self._rth_low = None
+            self._rth_open = None
             self.daily_trades = []
             self.daily_realized_cents = 0
             self.equity_peak_cents = 0
@@ -674,6 +816,54 @@ class KTwoLot60Engine:
             if price < bar[1]:
                 bar[1] = price
             bar[2] = price
+
+    def _note_rth_range(self, price: int, ts: datetime) -> None:
+        if self._rth_high is None or price > self._rth_high:
+            self._rth_high = price
+        if self._rth_low is None or price < self._rth_low:
+            self._rth_low = price
+        if self._rth_open is None and ts.astimezone(EASTERN).time() < OPEN_TRUST_END:
+            self._rth_open = price
+
+    def store_closed_session(self, session_date: str) -> bool:
+        """Write this RTH session's value area and range for the next day."""
+        if self._prior_saved_date == session_date:
+            return False
+        if self._rth_high is None or self._rth_low is None:
+            return False
+        if not self.profile.vah or not self.profile.val:
+            return False
+        levels = _prior_levels({
+            "vah": self.profile.vah / 4.0,
+            "val": self.profile.val / 4.0,
+            "high": self._rth_high / 4.0,
+            "low": self._rth_low / 4.0,
+        })
+        if levels is None:
+            return False
+        _write_prior_session({
+            "session_date": session_date,
+            "source": "close",
+            **levels,
+        })
+        self._prior_saved_date = session_date
+        if self.diag:
+            self.diag.info(
+                "prior_session_saved",
+                session_date=session_date,
+                vah=levels["vah"],
+                val=levels["val"],
+                high=levels["high"],
+                low=levels["low"],
+            )
+        return True
+
+    def _prior_day_view(self) -> dict:
+        today = self.session_date or datetime.now(EASTERN).date().isoformat()
+        engine_open = None
+        if self._rth_open is not None:
+            engine_open = self._rth_open / 4.0
+        return prior_day_status(today, INSTRUMENT, engine_open)
 
     def _load_manual_atr(self):
         if not ATR_MANUAL_PATH.exists():
@@ -1515,6 +1705,7 @@ class KTwoLot60Engine:
             }
             if self.profile.poc
             else None,
+            "prior_day": self._prior_day_view(),
             "trade_levels": self._trade_levels(),
         }
 
@@ -2780,6 +2971,52 @@ class ConnectionManager:
             "status": None,
         }
 
+    def get_prior_session(self) -> dict:
+        today = datetime.now(EASTERN).date().isoformat()
+        engine_open = None
+        if self.engine and self.engine._rth_open is not None:
+            engine_open = self.engine._rth_open / 4.0
+        view = prior_day_status(today, INSTRUMENT, engine_open)
+        status = self._engine_status_with_broker() if self.engine else None
+        return {"success": True, **view, "status": status}
+
+    def set_prior_session(
+        self,
+        vah: Optional[float],
+        val: Optional[float],
+        high: Optional[float],
+        low: Optional[float],
+        clear: bool = False,
+    ) -> dict:
+        """Manual prior-day levels for a morning the bot was off at the close."""
+        if clear or vah is None or val is None or high is None or low is None:
+            if clear or all(v is None for v in (vah, val, high, low)):
+                if PRIOR_SESSION_PATH.exists():
+                    PRIOR_SESSION_PATH.unlink()
+                if self.engine:
+                    self.engine._prior_saved_date = None
+                return self.get_prior_session()
+            raise ValueError("Enter VAH, VAL, high, and low")
+        levels = _prior_levels({
+            "vah": vah,
+            "val": val,
+            "high": high,
+            "low": low,
+        })
+        if levels is None or not (
+            levels["high"] >= levels["vah"] >= levels["val"] >= levels["low"]
+        ):
+            raise ValueError("Need high ≥ VAH ≥ VAL ≥ low, all above 0")
+        today = datetime.now(EASTERN).date()
+        _write_prior_session({
+            "session_date": previous_weekday(today).isoformat(),
+            "source": "manual",
+            **levels,
+        })
+        if self.engine:
+            self.engine._prior_saved_date = None
+        return self.get_prior_session()
+
     def get_atr_lookback(self) -> dict:
         if self.engine:
             st = self.engine.get_status()
@@ -4015,6 +4252,16 @@ class ConnectionManager:
                 if (
                     not is_rth_now
                     and self.engine
+                    and self.engine.session_date
+                    and self.engine.store_closed_session(self.engine.session_date)
+                ):
+                    await self.broadcast({
+                        "type": "prior_session",
+                        "status": self._engine_status_with_broker(),
+                    })
+                if (
+                    not is_rth_now
+                    and self.engine
                     and self.engine.position
                     and self.engine.position.direction != 0
                 ):
@@ -4397,6 +4644,30 @@ async def update_runner_tp(payload: RunnerTPRequest):
     """Update runner take-profit price: {\"price\": 26350.25}."""
     try:
         return await manager.update_runner_tp(payload.price)
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.get("/api/strategy/prior-session")
+async def get_prior_session():
+    """Prior RTH value area and range, plus today's open gap label."""
+    try:
+        return manager.get_prior_session()
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/api/strategy/prior-session")
+async def set_prior_session(payload: PriorSessionRequest):
+    """Set or clear yesterday's VAH, VAL, high, and low in points."""
+    try:
+        return manager.set_prior_session(
+            payload.vah,
+            payload.val,
+            payload.high,
+            payload.low,
+            payload.clear,
+        )
     except Exception as e:
         return {"success": False, "error": str(e)}
 

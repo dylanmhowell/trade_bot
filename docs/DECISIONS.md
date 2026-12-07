@@ -71,6 +71,10 @@ Supersedes the single equity figure in #11. While trading, "Day drawdown" is the
 **Live daily P&L comes from today's Topstep fills.**
 The engine's daily total starts at zero on every process start, so a restart hid trades already closed at the broker. While live, the card is today's Topstep profitAndLoss minus fees and commissions, plus the engine's open P&L. Replay still uses the engine total.
 
+| 15 | 2026-12-07 |
+**Prior-day value and range are a label, saved at the cash close.**
+If the bot is still running at 16:00 ET it stores that session's VAH, VAL, high, and low for the next session. The dashboard compares the next 09:30 open to those levels and shows two different days: outside yesterday's value but still inside yesterday's high/low, or outside the prior day's range entirely. The label does not change entries or size. A manual entry covers mornings the bot was off at the close. The open only counts from a print in the first two minutes of RTH, so a late start cannot treat a later price as the open.
+
 ---
 
 ## Proposed, awaiting review
