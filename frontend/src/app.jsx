@@ -48,6 +48,12 @@ function App() {
   const [atrInfo, setAtrInfo] = useState(null);
   const [atrInput, setAtrInput] = useState('');
   const [atrSaving, setAtrSaving] = useState(false);
+  const [priorInfo, setPriorInfo] = useState(null);
+  const [priorVah, setPriorVah] = useState('');
+  const [priorVal, setPriorVal] = useState('');
+  const [priorHigh, setPriorHigh] = useState('');
+  const [priorLow, setPriorLow] = useState('');
+  const [priorSaving, setPriorSaving] = useState(false);
   const [instrument, setInstrument] = useState('mnq');
   const [enabledInstruments, setEnabledInstruments] = useState(['mnq']);
   const [sizeScale, setSizeScale] = useState(1);
@@ -282,6 +288,17 @@ function App() {
         // Backend may not expose CVD yet
       }
       try {
+        const priorRes = await fetch('/api/strategy/prior-session');
+        const priorData = await priorRes.json();
+        if (!cancelled && priorData.success !== false) {
+          setPriorInfo(priorData);
+          if (priorData.vah != null) {
+            setPriorVah(String(priorData.vah));
+            setPriorVal(String(priorData.val));
+            setPriorHigh(String(priorData.high));
+            setPriorLow(String(priorData.low));
+          }
+        }
         const res = await fetch('/api/strategy/atr-lookback');
         const data = await res.json();
         if (cancelled || !data.success) return;
@@ -301,6 +318,60 @@ function App() {
   const showToast = (message, error = false) => {
     setToast({ message, error });
     window.setTimeout(() => setToast(null), 4000);
+  };
+
+  const savePriorSession = async (clear = false) => {
+    setPriorSaving(true);
+    try {
+      const body = clear
+        ? { clear: true }
+        : {
+            vah: Number(priorVah),
+            val: Number(priorVal),
+            high: Number(priorHigh),
+            low: Number(priorLow),
+          };
+      if (
+        !clear &&
+        [body.vah, body.val, body.high, body.low].some(
+          (n) => !Number.isFinite(n) || n <= 0
+        )
+      ) {
+        showToast('Enter VAH, VAL, high, and low in points', true);
+        return;
+      }
+      const res = await fetch('/api/strategy/prior-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        showToast(data.error || 'Prior session update failed', true);
+        return;
+      }
+      setPriorInfo(data);
+      if (data.status) setStatus(data.status);
+      if (clear) {
+        setPriorVah('');
+        setPriorVal('');
+        setPriorHigh('');
+        setPriorLow('');
+        showToast('Prior session levels cleared');
+      } else {
+        setPriorVah(String(data.vah));
+        setPriorVal(String(data.val));
+        setPriorHigh(String(data.high));
+        setPriorLow(String(data.low));
+        showToast(
+          `Prior session ${data.session_date}: VAH ${data.vah} · VAL ${data.val}`
+        );
+      }
+    } catch (e) {
+      showToast(String(e.message || e), true);
+    } finally {
+      setPriorSaving(false);
+    }
   };
 
   const saveAtrLookback = async (clear = false) => {
@@ -345,6 +416,9 @@ function App() {
         setStatus(msg.status);
         if (msg.status?.atr) {
           setAtrInfo(msg.status.atr);
+        }
+        if (msg.status?.prior_day) {
+          setPriorInfo(msg.status.prior_day);
         }
         if (msg.status?.topstep_session) {
           setTopstepSession(msg.status.topstep_session);
@@ -423,6 +497,12 @@ function App() {
         }
         if (msg.message) {
           showToast(msg.message, msg.success === false);
+        }
+        break;
+      case 'prior_session':
+        if (msg.status) {
+          setStatus(msg.status);
+          if (msg.status.prior_day) setPriorInfo(msg.status.prior_day);
         }
         break;
       case 'atr_lookback':
@@ -868,6 +948,70 @@ function App() {
                   ? ` ($${(Number(atrInfo.tp1_pts) * 4 * Number(instrumentInfo.tick_value)).toFixed(0)})`
                   : ''}
             </span>
+          </div>
+          <div className="atr-row">
+            <label className="atr-label prior-label" title="Yesterday's value area high">
+              VAH
+              <input
+                type="number"
+                step="0.25"
+                min="0"
+                value={priorVah}
+                onChange={(e) => setPriorVah(e.target.value)}
+                disabled={!connected || priorSaving}
+              />
+            </label>
+            <label className="atr-label prior-label" title="Yesterday's value area low">
+              VAL
+              <input
+                type="number"
+                step="0.25"
+                min="0"
+                value={priorVal}
+                onChange={(e) => setPriorVal(e.target.value)}
+                disabled={!connected || priorSaving}
+              />
+            </label>
+            <label className="atr-label prior-label" title="Yesterday's RTH high">
+              High
+              <input
+                type="number"
+                step="0.25"
+                min="0"
+                value={priorHigh}
+                onChange={(e) => setPriorHigh(e.target.value)}
+                disabled={!connected || priorSaving}
+              />
+            </label>
+            <label className="atr-label prior-label" title="Yesterday's RTH low">
+              Low
+              <input
+                type="number"
+                step="0.25"
+                min="0"
+                value={priorLow}
+                onChange={(e) => setPriorLow(e.target.value)}
+                disabled={!connected || priorSaving}
+              />
+            </label>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => savePriorSession(false)}
+              disabled={!connected || priorSaving}
+            >
+              {priorSaving ? 'Saving…' : 'Apply'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => savePriorSession(true)}
+              disabled={!connected || priorSaving || priorInfo?.vah == null}
+              title="Clear prior session levels"
+            >
+              Clear
+            </button>
+            <span className="atr-hint">{priorHint(priorInfo)}</span>
           </div>
         </div>
 
@@ -1413,6 +1557,18 @@ function RuleIndicators({ status }) {
           }
         />
         <RulePill
+          label={priorGapLabel(status.prior_day)}
+          on={status.prior_day?.gap === 'outside_value'}
+          warn={status.prior_day?.gap === 'outside_range'}
+          muted={
+            !status.prior_day ||
+            status.prior_day.gap === 'unset' ||
+            status.prior_day.gap === 'waiting_open' ||
+            status.prior_day.gap === 'saved_for_next'
+          }
+          hint={priorHint(status.prior_day)}
+        />
+        <RulePill
           label={brokerLabel(status.broker)}
           on={Boolean(status.broker?.synced_at) && !status.broker?.desync}
           warn={Boolean(status.broker?.desync)}
@@ -1429,6 +1585,41 @@ function RuleIndicators({ status }) {
       </p>
     </section>
   );
+}
+
+function priorGapLabel(prior) {
+  const gap = prior?.gap;
+  if (gap === 'outside_value') return 'Outside value';
+  if (gap === 'outside_range') return 'Outside range';
+  if (gap === 'inside') return 'Inside value';
+  if (gap === 'saved_for_next') return 'Prior saved';
+  if (gap === 'waiting_open') return 'Prior day';
+  return 'Prior day';
+}
+
+function priorHint(prior) {
+  if (!prior || prior.gap === 'unset' || prior.vah == null) {
+    return 'Yesterday’s VAH, VAL, high, and low. Saved automatically at 16:00 ET if the bot is running.';
+  }
+  const levels = `VAH ${Number(prior.vah).toFixed(2)} · VAL ${Number(prior.val).toFixed(2)} · H ${Number(prior.high).toFixed(2)} · L ${Number(prior.low).toFixed(2)}`;
+  const from =
+    prior.source === 'close'
+      ? `Saved at the close of ${prior.session_date}`
+      : `Manual for ${prior.session_date}`;
+  if (prior.gap === 'saved_for_next') {
+    return `${from}. Used on the next session. ${levels}`;
+  }
+  if (prior.gap === 'waiting_open') {
+    return `${from}. Waiting for the 9:30 ET open. ${levels}`;
+  }
+  const open = prior.open != null ? `Open ${Number(prior.open).toFixed(2)}. ` : '';
+  if (prior.gap === 'outside_value') {
+    return `${open}Outside yesterday’s value, inside yesterday’s range. ${from}. ${levels}`;
+  }
+  if (prior.gap === 'outside_range') {
+    return `${open}Open is outside yesterday’s high/low. Not the day to size up. ${from}. ${levels}`;
+  }
+  return `${open}Open is inside yesterday’s value. ${from}. ${levels}`;
 }
 
 function brokerLabel(broker) {

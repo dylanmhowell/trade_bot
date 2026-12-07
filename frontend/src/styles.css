@@ -449,6 +449,10 @@ button:not(:disabled):hover {
   color: var(--text-muted);
 }
 
+.prior-label input {
+  width: 112px;
+}
+
 .atr-label input {
   width: 96px;
   padding: 7px 10px;
