@@ -369,6 +369,12 @@ button:not(:disabled):hover {
   background: color-mix(in srgb, var(--green) 12%, transparent);
 }
 
+.rules-ready.paused {
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+  background: color-mix(in srgb, var(--amber) 12%, transparent);
+}
+
 .rules-grid {
   display: flex;
   flex-wrap: wrap;

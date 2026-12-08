@@ -393,6 +393,11 @@ class PriorSessionRequest(BaseModel):
     clear: bool = False
 
 
+class EntriesPausedRequest(BaseModel):
+    """Block new entries while the session keeps running."""
+    paused: bool
+
+
 class CvdFilterRequest(BaseModel):
     """Toggle CVD slope / divergence entry filters (5m default lookbacks)."""
     slope_filter: Optional[bool] = None
@@ -500,6 +505,8 @@ class KTwoLot60Engine:
         self.max_drawdown_cents = 0
         # Live mode clears this until today's VA has been seeded from history
         self.entries_enabled = True
+        # Manual pause: still arm, log, and manage open trades; do not enter.
+        self.entries_paused = False
 
         # Champion extras: ATR lookback TP1, BE, runner push
         self._entry_tp1_ticks: Optional[int] = None
@@ -593,6 +600,8 @@ class KTwoLot60Engine:
             if not self.entries_enabled:
                 # Only note when a trigger cross actually happens
                 self._check_entry(price, ts, log_only_block="entries_disabled")
+            elif self.entries_paused:
+                self._check_entry(price, ts, log_only_block="entries_paused")
             elif self.friday_blocked:
                 self._check_entry(price, ts, log_only_block="friday_blocked")
             elif not self.entry_window_open:
@@ -1616,6 +1625,7 @@ class KTwoLot60Engine:
                 cvd_reason = "cvd_ok" if cvd_ok else "cvd_not_ready"
         can_enter = bool(
             self.entries_enabled
+            and not self.entries_paused
             and self.entry_window_open
             and armed
             and not self.position
@@ -1649,6 +1659,7 @@ class KTwoLot60Engine:
             "realized_pnl": self.daily_realized_cents / 100.0,
             "max_drawdown": self.max_drawdown_cents / 100.0,
             "entries_enabled": self.entries_enabled,
+            "entries_paused": self.entries_paused,
             "entry_window_open": self.entry_window_open,
             "friday_blocked": self.friday_blocked,
             "rth_active": self.rth_active,
@@ -2897,6 +2908,22 @@ class ConnectionManager:
         except Exception as e:
             if self.diag:
                 self.diag.info("stop_resize_error", error=str(e))
+
+    def set_entries_paused(self, paused: bool) -> dict:
+        """Block or allow new entries. Arming, exits, and the feed keep running."""
+        if not self.engine:
+            raise RuntimeError("Strategy is not running")
+        self.engine.entries_paused = bool(paused)
+        if self.diag:
+            self.diag.info(
+                "entries_paused",
+                paused=self.engine.entries_paused,
+            )
+        return {
+            "success": True,
+            "entries_paused": self.engine.entries_paused,
+            "status": self._engine_status_with_broker(),
+        }
 
     def get_cvd_filters(self) -> dict:
         snap = None
@@ -4686,6 +4713,15 @@ async def set_atr_lookback(payload: AtrLookbackRequest):
     """Set manual 5-day mean ATR in points (ATR(14) on 15m RTH). null clears."""
     try:
         return manager.set_atr_lookback(payload.atr_pts)
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/api/strategy/entries-paused")
+async def set_entries_paused(payload: EntriesPausedRequest):
+    """Pause or resume new entries without stopping the session."""
+    try:
+        return manager.set_entries_paused(payload.paused)
     except Exception as e:
         return {"success": False, "error": str(e)}
 
