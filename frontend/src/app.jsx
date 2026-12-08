@@ -41,6 +41,7 @@ function App() {
   const [pnl, setPnl] = useState(0);
   const [toast, setToast] = useState(null);
   const [closing, setClosing] = useState(false);
+  const [pausingEntries, setPausingEntries] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [replayProgress, setReplayProgress] = useState(null);
   const [soundOn, setSoundOn] = useState(true);
@@ -407,6 +408,28 @@ function App() {
       showToast(String(e.message || e), true);
     } finally {
       setAtrSaving(false);
+    }
+  };
+
+  const setEntriesPaused = async (paused) => {
+    setPausingEntries(true);
+    try {
+      const res = await fetch('/api/strategy/entries-paused', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paused }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        showToast(data.error || 'Could not change entries', true);
+        return;
+      }
+      if (data.status) setStatus(data.status);
+      showToast(paused ? 'Entries paused' : 'Entries resumed');
+    } catch (e) {
+      showToast(String(e.message || e), true);
+    } finally {
+      setPausingEntries(false);
     }
   };
 
@@ -1024,9 +1047,26 @@ function App() {
             {mode === 'replay' ? 'Start replay' : 'Start strategy'}
           </button>
         ) : (
-          <button className="btn btn-danger" onClick={stopStrategy}>
-            Stop
-          </button>
+          <>
+            <button className="btn btn-danger" onClick={stopStrategy}>
+              Stop
+            </button>
+            <button
+              type="button"
+              className={
+                status?.entries_paused ? 'btn btn-primary' : 'btn btn-warning'
+              }
+              onClick={() => setEntriesPaused(!status?.entries_paused)}
+              disabled={!connected || pausingEntries || !status}
+              title="Keep collecting data and updating arm checks. Block new entries only."
+            >
+              {pausingEntries
+                ? 'Updating…'
+                : status?.entries_paused
+                  ? 'Resume entries'
+                  : 'Pause entries'}
+            </button>
+          </>
         )}
 
         <button
@@ -1481,8 +1521,18 @@ function RuleIndicators({ status }) {
     <section className="panel rules-panel">
       <div className="rules-header">
         <h3 className="section-title">Rules</h3>
-        <span className={`rules-ready ${canEnter ? 'on' : ''}`}>
-          {canEnter ? 'Ready to fire' : inPosition ? 'In trade' : 'Not ready'}
+        <span
+          className={`rules-ready ${
+            status.entries_paused ? 'paused' : canEnter ? 'on' : ''
+          }`}
+        >
+          {status.entries_paused
+            ? 'Entries paused'
+            : canEnter
+              ? 'Ready to fire'
+              : inPosition
+                ? 'In trade'
+                : 'Not ready'}
         </span>
       </div>
       <div className="rules-grid">
@@ -1490,6 +1540,16 @@ function RuleIndicators({ status }) {
           label="VA seeded"
           on={!!status.entries_enabled}
           hint="Entries unlock after value area is built"
+        />
+        <RulePill
+          label={status.entries_paused ? 'Entries paused' : 'Entries live'}
+          on={!status.entries_paused}
+          warn={!!status.entries_paused}
+          hint={
+            status.entries_paused
+              ? 'No new orders. Arming, price, and exits still run.'
+              : 'New entries allowed when the other checks pass'
+          }
         />
         <RulePill
           label="Entry window"
@@ -1578,6 +1638,9 @@ function RuleIndicators({ status }) {
       </div>
       <p className="rules-detail">
         {armDetail}
+        {status.entries_paused
+          ? ' · paused: a cross while paused is not filled'
+          : ''}
         {lastVsTrigger ? ` · ${lastVsTrigger}` : ''}
         {status.broker?.note
           ? ` · broker ${String(status.broker.note).replaceAll('_', ' ')}`

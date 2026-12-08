@@ -75,6 +75,10 @@ The engine's daily total starts at zero on every process start, so a restart hid
 **Prior-day value and range are a label, saved at the cash close.**
 If the bot is still running at 16:00 ET it stores that session's VAH, VAL, high, and low for the next session. The dashboard compares the next 09:30 open to those levels and shows two different days: outside yesterday's value but still inside yesterday's high/low, or outside the prior day's range entirely. The label does not change entries or size. A manual entry covers mornings the bot was off at the close. The open only counts from a print in the first two minutes of RTH, so a late start cannot treat a later price as the open.
 
+| 16 | 2026-12-08 |
+**Entries can be paused without stopping the session.**
+Pause blocks new orders only. Ticks, the value area, arm checks, and exits on an open trade keep running. A trigger that prints while paused is logged and not filled; the next entry needs a fresh cross after resume. The flag lives on the running process and starts off after a restart.
+
 ---
 
 ## Proposed, awaiting review
