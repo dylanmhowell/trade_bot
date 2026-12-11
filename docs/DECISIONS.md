@@ -91,6 +91,10 @@ Previously, prints were only persisted to `output/live/ticks/{instrument}/{day}.
 **`atr_daily.json` overrides same-day-only manual ATR; fix XFA tick touch-disarm; lower Combine default risk.**
 Late 2026 tick testing + a 3,616-session (2010–2026) NQ study showed three issues: (1) a stale `atr_manual.json` (55 pt) stayed active across days and overrode rolling 5-day `atr_daily.json` (85–111 pt in Dec 2026), making stops too tight; `atr_daily.json` now takes priority whenever 5+ sessions exist, and manual ATR is date-stamped (`date: YYYY-MM-DD` ET) so it applies only as a fallback on the day it is set (never leaking across days or into historical replays). (2) `XFA Breakout` disarmed on the exact touch tick (`price >= tpo.vah` / `<= tpo.val`) and required a 2-tick jump (`prev_price < vah and price > vah`), missing almost every tick-by-tick breakout; it now triggers on `price > prev_tpo_vah` / `< prev_tpo_val` while armed and disarms only strictly outside VA. (3) `Combine VWAP` default risk is lowered from scale 3 ($500 MNQ, 26.8% 16-yr $50k Combine pass rate) to scale 2 ($350 MNQ, 35.7% pass rate); keeping Trade #2 after a loss is preserved because cutting it halved 16-year profit (+171R → +85R).
 
+| 20 | 2026-12-11 |
+**Floor XFA Breakout pyramid add size (`floor(base_qty * 0.5)`) for a strict ≥0R house-money floor.**
+Previously `max(1, round(base_qty * 0.5))` rounded 3 base lots up to +2 add lots (and added +1 on a 1-lot base), which caused a stop-out at the +0.5R unified floor to lose `-0.5R` instead of scratching at `0R` (seen on Dec 2 & Dec 3, 2026). `pyramid_add_lots()` now floors `base_qty * 0.5` (`1 → 0`, `2 → 1`, `3 → 1`, `4 → 2`, `5 → 2`), guaranteeing ≥0R on the +0.5R unified stop across every lot size.
+
 ---
 
 ## Proposed, awaiting review

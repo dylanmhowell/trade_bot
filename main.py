@@ -33,6 +33,7 @@ from strategy_modes import (
     list_strategy_modes,
     min_atr5_ticks_for_mode,
     normalize_strategy_mode,
+    pyramid_add_lots,
     risk_steps_for_mode,
     target_risk_for_mode,
 )
@@ -508,7 +509,7 @@ def instrument_status(atr_ticks: Optional[int] = None) -> dict:
         stop_pts = float(dyn["stop_pts"])
         stop_risk_dollars = float(dyn["actual_risk_dollars"])
         push_pts = 0.0
-        add_lots = max(1, int(round(lots * float(mode_cfg.get("pyramid_size_frac", 0.5)))))
+        add_lots = pyramid_add_lots(lots, float(mode_cfg.get("pyramid_size_frac", 0.5)))
         strategy_name = (
             f"{INSTRUMENT.upper()} · XFA Breakout · 30m TPO + VWAP slope · "
             f"VWAP trail + 0.5× pyramid @ +1.5R"
@@ -516,7 +517,11 @@ def instrument_status(atr_ticks: Optional[int] = None) -> dict:
         rules = {
             "setup": "XFA Breakout: arm on 30m TPO POC cross, break TPO VAH (long) / VAL (short) aligned with RTH VWAP + 15m slope",
             "tp1": "Uncapped — BE + developing VWAP trailing stop after +1.0R to 16:00 ET",
-            "runner": f"House-money pyramid: +{add_lots} lots (0.5×) at +1.5R before 14:00 ET, stop → +0.5R (0R floor)",
+            "runner": (
+                f"House-money pyramid: +{add_lots} lots (≤0.5×) at +1.5R before 14:00 ET, stop → +0.5R (≥0R floor)"
+                if add_lots > 0
+                else "Pyramid skipped on 1-lot base (requires ≥2 lots for ≥0R house-money floor)"
+            ),
             "stop": f"1.0 × ATR5 (~{stop_pts:g} pt · ${stop_risk_dollars:.0f} base risk · {lots} lots)",
             "breakeven": "BE + VWAP trail at +1.0R",
             "friday": "Allowed",
@@ -2141,48 +2146,51 @@ class KTwoLot60Engine:
             and self.entries_enabled
             and not self.entries_paused
         ):
-            add_qty = max(1, int(round(pos.base_qty * float(cfg["pyramid_size_frac"]))))
-            floor_stop = pos.entry_price + d * pyr_floor_off
-            if (d == 1 and floor_stop > desired_stop) or (d == -1 and floor_stop < desired_stop):
-                desired_stop = floor_stop
-
-            # Ensure unified stop stays strictly protective below/above add fill price
-            if (d == 1 and desired_stop < price) or (d == -1 and desired_stop > price):
-                pos.legs[0].stop = desired_stop
-                pos.legs[1].open = True
-                pos.legs[1].kind = "pyramid"
-                pos.legs[1].qty = add_qty
-                pos.legs[1].entry_price = price
-                pos.legs[1].target = 0
-                pos.legs[1].stop = desired_stop
+            add_qty = pyramid_add_lots(pos.base_qty, float(cfg["pyramid_size_frac"]))
+            if add_qty <= 0:
                 pos.pyramid_done = True
-                pos.be_armed = True
-                pos.vwap_trail_armed = True
-                pos.total_lots_entered += add_qty
-                pos.last_broker_stop = desired_stop
-                self.total_commission_cents += add_qty * COMMISSION_CENTS
-                pyr_fired = True
+            else:
+                floor_stop = pos.entry_price + d * pyr_floor_off
+                if (d == 1 and floor_stop > desired_stop) or (d == -1 and floor_stop < desired_stop):
+                    desired_stop = floor_stop
 
-                total_qty = self.open_leg_count()
-                if self.diag:
-                    self.diag.info(
-                        "pyramid_add",
-                        ts=ts,
-                        direction="long" if d == 1 else "short",
-                        add_price=self._px(price),
-                        add_qty=add_qty,
-                        total_qty=total_qty,
-                        new_stop=self._px(desired_stop),
-                    )
-                actions.append({
-                    "action": "pyramid_add",
-                    "direction": "long" if d == 1 else "short",
-                    "price": price,
-                    "quantity": add_qty,
-                    "total_qty": total_qty,
-                    "new_stop": desired_stop,
-                    "timestamp": ts.isoformat(),
-                })
+                # Ensure unified stop stays strictly protective below/above add fill price
+                if (d == 1 and desired_stop < price) or (d == -1 and desired_stop > price):
+                    pos.legs[0].stop = desired_stop
+                    pos.legs[1].open = True
+                    pos.legs[1].kind = "pyramid"
+                    pos.legs[1].qty = add_qty
+                    pos.legs[1].entry_price = price
+                    pos.legs[1].target = 0
+                    pos.legs[1].stop = desired_stop
+                    pos.pyramid_done = True
+                    pos.be_armed = True
+                    pos.vwap_trail_armed = True
+                    pos.total_lots_entered += add_qty
+                    pos.last_broker_stop = desired_stop
+                    self.total_commission_cents += add_qty * COMMISSION_CENTS
+                    pyr_fired = True
+
+                    total_qty = self.open_leg_count()
+                    if self.diag:
+                        self.diag.info(
+                            "pyramid_add",
+                            ts=ts,
+                            direction="long" if d == 1 else "short",
+                            add_price=self._px(price),
+                            add_qty=add_qty,
+                            total_qty=total_qty,
+                            new_stop=self._px(desired_stop),
+                        )
+                    actions.append({
+                        "action": "pyramid_add",
+                        "direction": "long" if d == 1 else "short",
+                        "price": price,
+                        "quantity": add_qty,
+                        "total_qty": total_qty,
+                        "new_stop": desired_stop,
+                        "timestamp": ts.isoformat(),
+                    })
 
         # 3. Apply stop ratchet (if not already emitted with pyramid_add)
         if not pyr_fired and desired_stop != cur_stop:
