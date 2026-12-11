@@ -79,6 +79,10 @@ If the bot is still running at 16:00 ET it stores that session's VAH, VAL, high,
 **Entries can be paused without stopping the session.**
 Pause blocks new orders only. Ticks, the value area, arm checks, and exits on an open trade keep running. A trigger that prints while paused is logged and not filled; the next entry needs a fresh cross after resume. The flag lives on the running process and starts off after a restart.
 
+| 17 | 2026-12-11 |
+**Three selectable strategy modes: Value Area, Combine VWAP, and XFA Breakout.**
+Multi-year 1s-bar testing on NQ (2010–2026, IS 2010–2021 / OOS 2022–2026) showed breakout/trend geometry with ATR-scaled dollar-risk sizing outperforms fading across regimes, and Topstep's $50 Combine (50% consistency rule) vs. $150 XFA ($2k EOD MLL, uncapped upside) reward two different profiles. The bot now exposes three selectable modes (`GET/POST /api/strategy/mode`, persisted to `output/live/strategy_mode.json`): `value_area` (unchanged live champion), `combine_vwap` (RTH VWAP ±1.5σ trade-through breakout, 1.0× ATR5 stop, 1.5× ATR5 TP, max 2 trades/day, $1,450 daily profit cap, Fridays on), and `xfa_breakout` (30m TPO VA breakout aligned with RTH VWAP & 15m slope, 1.0× ATR5 stop, BE + VWAP trail after +1R to 16:00 ET, +1.5R 0.5× house-money pyramid raising unified stop to +0.5R before 14:00 ET). Live seeding populates VA, VWAP, and 30m TPO together from stored ticks and Topstep 1s bars.
+
 ---
 
 ## Proposed, awaiting review

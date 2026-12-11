@@ -212,6 +212,34 @@ button:not(:disabled):hover {
   opacity: 0.5;
 }
 
+.strategy-mode-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.strategy-mode-switch {
+  align-self: flex-start;
+}
+
+.mode-btn.active.strategy-combine_vwap {
+  background: color-mix(in srgb, var(--amber) 18%, var(--bg-panel-hover));
+  color: var(--amber);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--amber) 45%, var(--border-strong));
+}
+
+.mode-btn.active.strategy-xfa_breakout {
+  background: color-mix(in srgb, var(--green) 18%, var(--bg-panel-hover));
+  color: var(--green);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--green) 45%, var(--border-strong));
+}
+
+.strategy-mode-desc {
+  font-size: 0.78rem;
+  color: var(--text-dim);
+  line-height: 1.35;
+}
+
 .size-scale-field {
   display: flex;
   flex-direction: column;
