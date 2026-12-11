@@ -11,6 +11,7 @@ Supports three selectable strategy modes:
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from datetime import datetime, time as clock
 from typing import Any, Optional
@@ -184,6 +185,17 @@ def dynamic_lots_for_atr_risk(
         "point_value_dollars": point_value,
         "atr_ready": atr_ready,
     }
+
+
+def pyramid_add_lots(base_qty: int, frac: float = 0.5) -> int:
+    """Floor house-money pyramid add size so unified stop at +0.5R keeps >= 0R floor.
+
+    Examples (frac=0.5): 1 -> 0 (skip add), 2 -> 1 (0R), 3 -> 1 (+0.5R), 4 -> 2 (0R).
+    """
+    qty = int(base_qty)
+    if qty <= 1 or float(frac) <= 0.0:
+        return 0
+    return int(math.floor(qty * float(frac)))
 
 
 def list_strategy_modes(instrument: str) -> list[dict[str, Any]]:

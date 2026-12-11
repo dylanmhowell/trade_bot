@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import main
 from live_tick_store import EASTERN
-from strategy_modes import get_strategy_mode, target_risk_for_mode
+from strategy_modes import get_strategy_mode, pyramid_add_lots, target_risk_for_mode
 
 
 class CombineDefaultScaleTests(unittest.TestCase):
@@ -142,6 +142,72 @@ class XfaBreakoutTickTriggerTests(unittest.TestCase):
         )
         self.assertEqual(actions, [])
         self.assertEqual(eng.state, main.State.FLAT)
+
+    def test_pyramid_add_lots_floors_for_strict_house_money(self):
+        self.assertEqual(pyramid_add_lots(1, 0.5), 0)
+        self.assertEqual(pyramid_add_lots(2, 0.5), 1)
+        self.assertEqual(pyramid_add_lots(3, 0.5), 1)
+        self.assertEqual(pyramid_add_lots(4, 0.5), 2)
+        self.assertEqual(pyramid_add_lots(5, 0.5), 2)
+
+    def test_xfa_pyramid_3_lot_base_adds_1_lot_and_stays_positive_on_floor_stop(self):
+        eng = self._make_engine_with_tpo_and_vwap(1)
+        ts0 = datetime(2026, 12, 11, 10, 30, 0, tzinfo=EASTERN)
+        # 3-lot long at 100000 with 200-tick stop (50 pt)
+        eng.position = main.Position(
+            direction=1,
+            entry_price=100000,
+            entry_time=ts0,
+            total_lots_entered=3,
+            stop_ticks=200,
+            best_price=100000,
+            base_qty=3,
+            last_broker_stop=99800,
+        )
+        eng.position.legs[0].open = True
+        eng.position.legs[0].qty = 3
+        eng.position.legs[0].entry_price = 100000
+        eng.position.legs[0].stop = 99800
+        eng.position.legs[0].kind = "trail"
+        eng.state = main.State.IN_POSITION
+
+        # +1.5R (+300 ticks) before 14:00 ET triggers pyramid of +1 lot (floor(3*0.5))
+        actions = eng._manage_xfa_position(100300, ts0 + timedelta(minutes=10), 100050.0)
+        pyr_actions = [a for a in actions if a.get("action") == "pyramid_add"]
+        self.assertEqual(len(pyr_actions), 1)
+        self.assertEqual(pyr_actions[0]["quantity"], 1)
+        self.assertEqual(pyr_actions[0]["total_qty"], 4)
+        self.assertEqual(pyr_actions[0]["new_stop"], 100100)  # +0.5R floor
+
+        # Stop hit at +0.5R floor (100100): 3*(+100) + 1*(-200) = +100 ticks net positive!
+        exits = eng._check_exits(100100, ts0 + timedelta(minutes=15))
+        summary = next(a["data"] for a in exits if a.get("action") == "trade_summary")
+        self.assertGreater(summary["net_pnl"], 0.0)
+
+    def test_xfa_pyramid_skipped_on_1_lot_base(self):
+        eng = self._make_engine_with_tpo_and_vwap(1)
+        ts0 = datetime(2026, 12, 11, 10, 30, 0, tzinfo=EASTERN)
+        eng.position = main.Position(
+            direction=1,
+            entry_price=100000,
+            entry_time=ts0,
+            total_lots_entered=1,
+            stop_ticks=200,
+            best_price=100000,
+            base_qty=1,
+            last_broker_stop=99800,
+        )
+        eng.position.legs[0].open = True
+        eng.position.legs[0].qty = 1
+        eng.position.legs[0].entry_price = 100000
+        eng.position.legs[0].stop = 99800
+        eng.position.legs[0].kind = "trail"
+        eng.state = main.State.IN_POSITION
+
+        actions = eng._manage_xfa_position(100300, ts0 + timedelta(minutes=10), 100050.0)
+        self.assertFalse(any(a.get("action") == "pyramid_add" for a in actions))
+        self.assertFalse(eng.position.legs[1].open)
+        self.assertEqual(eng.position.total_lots_entered, 1)
 
 
 class AtrPriorityAndSameDayManualTests(unittest.TestCase):
