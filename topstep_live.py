@@ -258,6 +258,7 @@ def seed_value_area_from_bars(
     end_before: Optional[datetime] = None,
     vwap: Any = None,
     tpo: Any = None,
+    atr_5m: Any = None,
 ) -> tuple[Optional[tuple[int, int, int]], Optional[float], int]:
     """Fold OHLC bars into the developing VA.
 
@@ -304,15 +305,39 @@ def seed_value_area_from_bars(
                 if part > 0:
                     profile = value_area.add(tick, part) or profile
 
+        close_ticks = price_to_ticks(close)
         if vwap is not None:
-            vwap.add_bar(high, low, price_to_ticks(close), volume, ts)
+            vwap.add_bar(high, low, close_ticks, volume, ts)
         if tpo is not None:
             tpo.add_range(low, high, ts)
+        if atr_5m is not None:
+            atr_5m.add_bar(high, low, close_ticks, ts)
 
         last_close = close
         used += 1
 
     return profile, last_close, used
+
+
+def seed_atr_5m_from_bars(atr_5m: Any, bars: list[dict]) -> int:
+    """Fold OHLC bars (typically 5m history bars) into a RollingFiveMinAtrTracker."""
+    used = 0
+    ordered = sorted(bars, key=lambda b: str(b.get("t") or ""))
+    for bar in ordered:
+        try:
+            low = price_to_ticks(float(bar["l"]))
+            high = price_to_ticks(float(bar["h"]))
+            close = price_to_ticks(float(bar["c"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if high < low:
+            low, high = high, low
+        if high <= 0 or low <= 0:
+            continue
+        ts = _parse_timestamp(bar.get("t"))
+        atr_5m.add_bar(high, low, close, ts)
+        used += 1
+    return used
 
 
 def seed_value_area_from_ticks(
@@ -323,6 +348,7 @@ def seed_value_area_from_ticks(
     *,
     vwap: Any = None,
     tpo: Any = None,
+    atr_5m: Any = None,
 ) -> tuple[Optional[tuple[int, int, int]], Optional[float], int]:
     """Fold stored live ticks into the developing VA (exact prints)."""
     from backtest_va import from_100ns
@@ -341,6 +367,8 @@ def seed_value_area_from_ticks(
             vwap.add_tick(px, vol, ts)
         if tpo is not None:
             tpo.add_tick(px, ts)
+        if atr_5m is not None:
+            atr_5m.add_tick(px, ts)
         last_close = ticks_to_price(px)
         used += 1
     return profile, last_close, used
