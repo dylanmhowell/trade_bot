@@ -137,12 +137,14 @@ class TopstepMarketHub:
         event_queue: asyncio.Queue,
         loop: asyncio.AbstractEventLoop,
         hub_url: str = RTC_MARKET_HUB,
+        subscribe_quotes: bool = True,
     ):
         self.token_factory = token_factory
         self.contract_id = contract_id
         self.event_queue = event_queue
         self.loop = loop
         self.hub_url = hub_url.rstrip("/")
+        self.subscribe_quotes = subscribe_quotes
         self.connection = None
         self._started = False
 
@@ -158,7 +160,8 @@ class TopstepMarketHub:
     def _on_open(self):
         logger.info("Market hub connected; subscribing %s", self.contract_id)
         assert self.connection is not None
-        self.connection.send("SubscribeContractQuotes", [self.contract_id])
+        if self.subscribe_quotes:
+            self.connection.send("SubscribeContractQuotes", [self.contract_id])
         self.connection.send("SubscribeContractTrades", [self.contract_id])
         self._enqueue(("status", f"Subscribed to {self.contract_id}"))
 
@@ -217,9 +220,10 @@ class TopstepMarketHub:
     def stop(self):
         if self.connection and self._started:
             try:
-                self.connection.send(
-                    "UnsubscribeContractQuotes", [self.contract_id]
-                )
+                if self.subscribe_quotes:
+                    self.connection.send(
+                        "UnsubscribeContractQuotes", [self.contract_id]
+                    )
                 self.connection.send(
                     "UnsubscribeContractTrades", [self.contract_id]
                 )

@@ -65,6 +65,7 @@ function App() {
   const [cvdSlopeFilter, setCvdSlopeFilter] = useState(false);
   const [cvdDivFilter, setCvdDivFilter] = useState(false);
   const [cvdBusy, setCvdBusy] = useState(false);
+  const [tickCollector, setTickCollector] = useState(null);
   const wsRef = useRef(null);
   const soundOnRef = useRef(true);
 
@@ -127,6 +128,15 @@ function App() {
         setSizeScale(Math.max(1, Math.min(4, Number(instData.size_scale) || 1)));
         setInstrumentInfo(instData);
         await loadSessions(inst);
+        try {
+          const tcRes = await fetch('/api/tick-collector');
+          if (tcRes.ok) {
+            const tcData = await tcRes.json();
+            if (!cancelled && tcData.success) setTickCollector(tcData);
+          }
+        } catch {
+          // Optional on older backend before restart
+        }
       } catch {
         // Backend may not be up yet; user can retry after starting main.py
       }
@@ -606,6 +616,11 @@ function App() {
         }
         break;
       }
+      case 'tick_collector':
+        if (msg.data) {
+          setTickCollector(msg.data);
+        }
+        break;
       case 'status':
         showToast(msg.message, String(msg.message || '').toLowerCase().includes('fail'));
         if (String(msg.message || '').toLowerCase().includes('start failed')) {
@@ -747,6 +762,27 @@ function App() {
             <span className="pill-dot" />
             {connected ? 'UI connected' : 'UI disconnected'}
           </div>
+          {tickCollector && tickCollector.enabled && (
+            <div
+              className={`pill ${tickCollector.collecting ? 'online' : ''}`}
+              title={
+                tickCollector.error
+                  ? `Tick recorder: ${tickCollector.error}`
+                  : `Tick recorder (${tickCollector.source || 'background'} · ${tickCollector.state || 'idle'}${
+                      tickCollector.contract_id ? ` · ${tickCollector.contract_id}` : ''
+                    })`
+              }
+            >
+              <span className="pill-dot" />
+              {tickCollector.collecting
+                ? `Recording ${String(tickCollector.instrument || instrument).toUpperCase()}`
+                : tickCollector.state === 'market_closed'
+                  ? 'Market closed'
+                  : tickCollector.state === 'error' || tickCollector.state === 'reconnecting'
+                    ? 'Ticks reconnecting'
+                    : 'Ticks idle'}
+            </div>
+          )}
           {mode === 'live' && (
             <div
               className={`pill topstep-pill ${topstepPillClass(liveSession)}`}

@@ -83,6 +83,10 @@ Pause blocks new orders only. Ticks, the value area, arm checks, and exits on an
 **Three selectable strategy modes: Value Area, Combine VWAP, and XFA Breakout.**
 Multi-year 1s-bar testing on NQ (2010–2026, IS 2010–2021 / OOS 2022–2026) showed breakout/trend geometry with ATR-scaled dollar-risk sizing outperforms fading across regimes, and Topstep's $50 Combine (50% consistency rule) vs. $150 XFA ($2k EOD MLL, uncapped upside) reward two different profiles. The bot now exposes three selectable modes (`GET/POST /api/strategy/mode`, persisted to `output/live/strategy_mode.json`): `value_area` (unchanged live champion), `combine_vwap` (RTH VWAP ±1.5σ trade-through breakout, 1.0× ATR5 stop, 1.5× ATR5 TP, max 2 trades/day, $1,450 daily profit cap, Fridays on), and `xfa_breakout` (30m TPO VA breakout aligned with RTH VWAP & 15m slope, 1.0× ATR5 stop, BE + VWAP trail after +1R to 16:00 ET, +1.5R 0.5× house-money pyramid raising unified stop to +0.5R before 14:00 ET). Live seeding populates VA, VWAP, and 30m TPO together from stored ticks and Topstep 1s bars.
 
+| 18 | 2026-12-11 |
+**Always collect live ticks while `main.py` is running and CME futures are open.**
+Previously, prints were only persisted to `output/live/ticks/{instrument}/{day}.bin` while the strategy was started in live mode. A background tick collector now starts with FastAPI's lifespan and records `GatewayTrade` prints during CME Globex hours (Sun 18:00 ET → Fri 17:00 ET, pausing for the Mon–Thu 17:00–18:00 ET maintenance break) regardless of whether the strategy is stopped, paused, or running a replay/test. It yields cleanly (flushing and closing its `LiveTickStore` and SignalR hub) before live strategy mode takes over or an instrument switch runs, preventing duplicate ticks and Topstep token conflicts, and resumes automatically when live mode stops. Status is exposed at `GET /api/tick-collector` and shown in the dashboard header; toggleable via `ENABLE_BG_TICK_COLLECTOR` in `.env`.
+
 ---
 
 ## Proposed, awaiting review

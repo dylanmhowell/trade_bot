@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import logging
 import struct
+import time as monotonic_time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
@@ -41,6 +43,7 @@ from live_tick_store import (
     RECORD_SIZE,
     LiveTickStore,
     day_path,
+    is_futures_market_open,
     load_ticks,
 )
 from topstep_live import (
@@ -67,6 +70,8 @@ TOPSTEP_SYMBOL_SEARCH = settings.topstep_symbol_search
 TOPSTEP_CONTRACT_LIVE = settings.topstep_contract_live
 TOPSTEP_RTC_URL = settings.topstep_rtc_url
 TOPSTEP_ENABLE_ORDERS = settings.topstep_enable_orders
+ENABLE_BG_TICK_COLLECTOR = settings.enable_bg_tick_collector
+logger = logging.getLogger(__name__)
 
 EASTERN = ZoneInfo("America/New_York")
 
@@ -123,6 +128,10 @@ REPLAY_SPEEDS = {"10": 10.0, "50": 50.0, "max": None}
 BROKER_SYNC_INTERVAL_SEC = 5.0
 SESSION_HEALTH_INTERVAL_SEC = 20.0
 SESSION_RECLAIM_COOLDOWN_SEC = 15.0
+BG_COLLECTOR_IDLE_POLL_SEC = 15.0
+BG_COLLECTOR_FLUSH_SEC = 1.0
+BG_COLLECTOR_BACKOFF_MIN_SEC = 5.0
+BG_COLLECTOR_BACKOFF_MAX_SEC = 60.0
 
 
 def _read_prior_session() -> Optional[dict]:
@@ -3502,6 +3511,27 @@ class ConnectionManager:
         self._dd_max_day = None
         self._topstep_day_pnl: Optional[float] = None
         self._topstep_day_pnl_day = None
+        self._last_live_tick_flush = 0.0
+        self._live_ticks_saved = 0
+        self._live_last_tick_at: Optional[str] = None
+        # Always-on background tick collector (runs while main.py is up and
+        # CME futures are open, yielding only while live strategy owns the hub).
+        self._bg_collector_task: Optional[asyncio.Task] = None
+        self._bg_collector_stop: Optional[asyncio.Event] = None
+        self._bg_collector_wake: Optional[asyncio.Event] = None
+        self._bg_collector_idle: Optional[asyncio.Event] = None
+        self._bg_collector_paused = False
+        self._suppress_bg_resume = False
+        self._bg_queue: Optional[asyncio.Queue] = None
+        self._bg_collector_status: dict = {
+            "state": "idle",
+            "collecting": False,
+            "instrument": INSTRUMENT,
+            "contract_id": None,
+            "ticks_saved": 0,
+            "last_tick_at": None,
+            "error": None,
+        }
 
     def _clear_working_exits(self):
         self.working_exits = {"tp1": None, "opp": None, "stop": None}
@@ -3571,41 +3601,54 @@ class ConnectionManager:
         if strategy_mode:
             apply_strategy_mode(strategy_mode)
 
-        await self.stop_async()
-
-        self.diag = LiveDiagLog() if mode == "live" else None
-        log_path = None
-        if self.diag:
-            log_path = self.diag.open_day()
-            self.diag.info("mode", mode=mode, strategy_mode=STRATEGY_MODE)
-
-        self.engine = KTwoLot60Engine(diag=self.diag, strategy_mode=STRATEGY_MODE)
-        self.running = True
-        self.mode = mode
-        self.test_mode = mode != "live"
-        if self.diag and log_path:
-            self.diag.info("engine_start", log_file=str(log_path))
-            await self.broadcast({
-                "type": "status",
-                "message": f"Live diag log: {log_path}",
-            })
-
         if mode == "live":
-            if not TOPSTEP_USERNAME or not TOPSTEP_API_KEY:
-                self.running = False
-                raise RuntimeError(
-                    "Live mode requires TOPSTEP_USERNAME and TOPSTEP_API_KEY "
-                    "in .env"
-                )
-            client = await self._replace_topstep_client()
-            ok = await client.authenticate()
-            if not ok:
-                self.running = False
-                raise RuntimeError("TopstepX authentication failed")
+            await self.stop_async(resume_bg=False)
+            await self._pause_bg_tick_collector()
+            self._suppress_bg_resume = False
+        else:
+            await self.stop_async(resume_bg=True)
 
-        self.replay_task = asyncio.create_task(
-            self._market_data_loop(mode, session_date=session_date, speed=speed)
-        )
+        try:
+            self.diag = LiveDiagLog() if mode == "live" else None
+            log_path = None
+            if self.diag:
+                log_path = self.diag.open_day()
+                self.diag.info("mode", mode=mode, strategy_mode=STRATEGY_MODE)
+
+            self.engine = KTwoLot60Engine(diag=self.diag, strategy_mode=STRATEGY_MODE)
+            self.running = True
+            self.mode = mode
+            self.test_mode = mode != "live"
+            if self.diag and log_path:
+                self.diag.info("engine_start", log_file=str(log_path))
+                await self.broadcast({
+                    "type": "status",
+                    "message": f"Live diag log: {log_path}",
+                })
+
+            if mode == "live":
+                if not TOPSTEP_USERNAME or not TOPSTEP_API_KEY:
+                    self.running = False
+                    raise RuntimeError(
+                        "Live mode requires TOPSTEP_USERNAME and TOPSTEP_API_KEY "
+                        "in .env"
+                    )
+                client = await self._replace_topstep_client()
+                ok = await client.authenticate()
+                if not ok:
+                    self.running = False
+                    raise RuntimeError("TopstepX authentication failed")
+
+            self.replay_task = asyncio.create_task(
+                self._market_data_loop(mode, session_date=session_date, speed=speed)
+            )
+            if mode == "live":
+                await self._broadcast_bg_collector_status()
+        except Exception:
+            self.running = False
+            if mode == "live":
+                self._resume_bg_tick_collector()
+            raise
 
     async def ensure_topstep(self) -> TopstepClient:
         """Authenticate a Topstep client even when not running live."""
@@ -4944,6 +4987,12 @@ class ConnectionManager:
                 volume=max(1, int(trade.volume)),
                 ts=trade.timestamp,
             )
+            self._live_ticks_saved += 1
+            self._live_last_tick_at = trade.timestamp.isoformat()
+            now_mono = monotonic_time.monotonic()
+            if now_mono - self._last_live_tick_flush >= BG_COLLECTOR_FLUSH_SEC:
+                self.tick_store.flush()
+                self._last_live_tick_flush = now_mono
         except OSError as exc:
             if self.diag:
                 self.diag.info("tick_store_append_failed", error=str(exc))
@@ -5226,6 +5275,7 @@ class ConnectionManager:
         if self.tick_store:
             self.tick_store.close()
         self.tick_store = LiveTickStore(INSTRUMENT)
+        await self._broadcast_bg_collector_status()
 
         await self.broadcast({
             "type": "status",
@@ -5391,11 +5441,418 @@ class ConnectionManager:
             if self.market_hub:
                 await asyncio.to_thread(self.market_hub.stop)
                 self.market_hub = None
+            if self.tick_store:
+                try:
+                    self.tick_store.flush()
+                    self.tick_store.close()
+                except OSError:
+                    pass
+                self.tick_store = None
+            self.running = False
+            if not self._suppress_bg_resume:
+                self._resume_bg_tick_collector()
 
-    async def stop_async(self):
+    def bg_tick_collector_status(self) -> dict:
+        """Snapshot of tick recording status across live and background modes."""
+        market_open = is_futures_market_open()
+        if self.running and self.mode == "live":
+            collecting = self.tick_store is not None
+            return {
+                "enabled": ENABLE_BG_TICK_COLLECTOR,
+                "state": "live_strategy",
+                "collecting": collecting,
+                "source": "live_strategy",
+                "market_open": market_open,
+                "instrument": INSTRUMENT,
+                "contract_id": self.contract_id,
+                "ticks_saved": self._live_ticks_saved,
+                "last_tick_at": self._live_last_tick_at,
+                "error": None,
+            }
+        snap = dict(self._bg_collector_status)
+        snap["enabled"] = ENABLE_BG_TICK_COLLECTOR
+        snap["source"] = "background"
+        snap["market_open"] = market_open
+        return snap
+
+    async def _broadcast_bg_collector_status(self) -> None:
+        await self.broadcast({
+            "type": "tick_collector",
+            "data": self.bg_tick_collector_status(),
+        })
+
+    async def _set_bg_collector_status(
+        self,
+        *,
+        state: str,
+        collecting: bool,
+        instrument: Optional[str] = None,
+        contract_id: Optional[str] = None,
+        error: Optional[str] = None,
+    ) -> None:
+        prev_state = self._bg_collector_status.get("state")
+        prev_collecting = self._bg_collector_status.get("collecting")
+        prev_error = self._bg_collector_status.get("error")
+        prev_inst = self._bg_collector_status.get("instrument")
+        prev_contract = self._bg_collector_status.get("contract_id")
+        self._bg_collector_status.update({
+            "state": state,
+            "collecting": collecting,
+            "instrument": instrument if instrument is not None else INSTRUMENT,
+            "contract_id": contract_id,
+            "error": error,
+        })
+        changed = (
+            state != prev_state
+            or collecting != prev_collecting
+            or error != prev_error
+            or self._bg_collector_status["instrument"] != prev_inst
+            or contract_id != prev_contract
+        )
+        if changed:
+            await self._broadcast_bg_collector_status()
+
+    def _signal_bg_collector_wake(self) -> None:
+        if self._bg_collector_wake is not None:
+            self._bg_collector_wake.set()
+        q = self._bg_queue
+        if q is not None:
+            try:
+                q.put_nowait(("wakeup",))
+            except asyncio.QueueFull:
+                pass
+
+    def start_bg_tick_collector(self) -> None:
+        """Start the always-on background tick collector task."""
+        if self._bg_collector_task and not self._bg_collector_task.done():
+            return
+        self._bg_collector_stop = asyncio.Event()
+        self._bg_collector_wake = asyncio.Event()
+        self._bg_collector_idle = asyncio.Event()
+        self._bg_collector_idle.set()
+        self._bg_collector_paused = False
+        self._suppress_bg_resume = False
+        self._bg_collector_task = asyncio.create_task(
+            self._bg_tick_collector_loop()
+        )
+
+    async def stop_bg_tick_collector(self) -> None:
+        """Stop the background tick collector cleanly on shutdown."""
+        if self._bg_collector_stop is not None:
+            self._bg_collector_stop.set()
+        self._signal_bg_collector_wake()
+        task = self._bg_collector_task
+        self._bg_collector_task = None
+        if task and not task.done():
+            try:
+                await asyncio.wait_for(task, timeout=15.0)
+            except asyncio.TimeoutError:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def _pause_bg_tick_collector(self) -> None:
+        """Yield the market hub and tick store before live mode or instrument switch."""
+        self._bg_collector_paused = True
+        self._signal_bg_collector_wake()
+        task = self._bg_collector_task
+        idle = self._bg_collector_idle
+        if task and not task.done() and idle is not None:
+            try:
+                await asyncio.wait_for(idle.wait(), timeout=15.0)
+            except asyncio.TimeoutError:
+                logger.warning("Timed out waiting for background tick collector to pause")
+
+    def _resume_bg_tick_collector(self) -> None:
+        """Allow the background tick collector to resume when live mode is inactive."""
+        self._bg_collector_paused = False
+        self._signal_bg_collector_wake()
+
+    async def _wait_bg_collector_retry(self, seconds: float) -> None:
+        stop_ev = self._bg_collector_stop
+        wake_ev = self._bg_collector_wake
+        if stop_ev is None or wake_ev is None:
+            await asyncio.sleep(seconds)
+            return
+        wake_ev.clear()
+        if stop_ev.is_set():
+            return
+        stop_task = asyncio.create_task(stop_ev.wait())
+        wake_task = asyncio.create_task(wake_ev.wait())
+        try:
+            await asyncio.wait(
+                {stop_task, wake_task},
+                timeout=seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for t in (stop_task, wake_task):
+                if not t.done():
+                    t.cancel()
+                    try:
+                        await t
+                    except asyncio.CancelledError:
+                        pass
+
+    async def _bg_tick_collector_loop(self) -> None:
+        """Persist live Topstep trades whenever main.py is up and futures are open.
+
+        Runs regardless of whether the trading strategy is stopped, paused, or
+        running a replay/test. Yields cleanly while live strategy mode owns the
+        SignalR market hub and LiveTickStore so ticks are never duplicated.
+        """
+        stop_ev = self._bg_collector_stop
+        idle_ev = self._bg_collector_idle
+        assert stop_ev is not None and idle_ev is not None
+
+        backoff = BG_COLLECTOR_BACKOFF_MIN_SEC
+        while not stop_ev.is_set():
+            if not ENABLE_BG_TICK_COLLECTOR:
+                idle_ev.set()
+                await self._set_bg_collector_status(
+                    state="disabled",
+                    collecting=False,
+                    contract_id=None,
+                    error=None,
+                )
+                await self._wait_bg_collector_retry(BG_COLLECTOR_IDLE_POLL_SEC)
+                continue
+
+            if not TOPSTEP_USERNAME or not TOPSTEP_API_KEY:
+                idle_ev.set()
+                await self._set_bg_collector_status(
+                    state="disabled",
+                    collecting=False,
+                    contract_id=None,
+                    error="Topstep credentials not configured",
+                )
+                await self._wait_bg_collector_retry(BG_COLLECTOR_IDLE_POLL_SEC)
+                continue
+
+            if self._bg_collector_paused or (self.running and self.mode == "live"):
+                idle_ev.set()
+                await self._set_bg_collector_status(
+                    state="live_strategy" if (self.running and self.mode == "live") else "paused",
+                    collecting=False,
+                    contract_id=self.contract_id if (self.running and self.mode == "live") else None,
+                    error=None,
+                )
+                await self._wait_bg_collector_retry(BG_COLLECTOR_IDLE_POLL_SEC)
+                continue
+
+            if not is_futures_market_open():
+                idle_ev.set()
+                await self._set_bg_collector_status(
+                    state="market_closed",
+                    collecting=False,
+                    contract_id=None,
+                    error=None,
+                )
+                await self._wait_bg_collector_retry(BG_COLLECTOR_IDLE_POLL_SEC)
+                continue
+
+            idle_ev.clear()
+            bg_hub: Optional[TopstepMarketHub] = None
+            bg_store: Optional[LiveTickStore] = None
+            connected_at: Optional[float] = None
+            needs_backoff = False
+            try:
+                active_instrument = INSTRUMENT
+                await self._set_bg_collector_status(
+                    state="starting",
+                    collecting=False,
+                    instrument=active_instrument,
+                    contract_id=None,
+                    error=None,
+                )
+                client = await self.ensure_topstep()
+                if not await client.session_healthy():
+                    ok = await client.authenticate()
+                    if not ok:
+                        raise RuntimeError("TopstepX authentication failed")
+
+                contract = await client.resolve_contract(
+                    contract_id=TOPSTEP_CONTRACT_ID or None,
+                    search_text=TOPSTEP_SYMBOL_SEARCH,
+                    live=TOPSTEP_CONTRACT_LIVE,
+                )
+                contract_id = contract["id"]
+
+                # Re-check yield/shutdown conditions after async network calls
+                if (
+                    stop_ev.is_set()
+                    or self._bg_collector_paused
+                    or (self.running and self.mode == "live")
+                    or INSTRUMENT != active_instrument
+                    or not is_futures_market_open()
+                ):
+                    continue
+
+                bg_store = LiveTickStore(active_instrument)
+                bg_queue: asyncio.Queue = asyncio.Queue(maxsize=10000)
+                self._bg_queue = bg_queue
+                loop = asyncio.get_running_loop()
+                bg_hub = TopstepMarketHub(
+                    token_factory=lambda: client.token,
+                    contract_id=contract_id,
+                    event_queue=bg_queue,
+                    loop=loop,
+                    hub_url=TOPSTEP_RTC_URL,
+                    subscribe_quotes=False,
+                )
+                await asyncio.to_thread(bg_hub.start)
+                connected_at = loop.time()
+                last_flush = connected_at
+                last_health = connected_at
+                dirty = False
+
+                logger.info(
+                    "Background tick collector active on %s (%s)",
+                    active_instrument.upper(),
+                    contract_id,
+                )
+                await self._set_bg_collector_status(
+                    state="collecting",
+                    collecting=True,
+                    instrument=active_instrument,
+                    contract_id=contract_id,
+                    error=None,
+                )
+
+                while (
+                    not stop_ev.is_set()
+                    and not self._bg_collector_paused
+                    and not (self.running and self.mode == "live")
+                    and INSTRUMENT == active_instrument
+                    and is_futures_market_open()
+                ):
+                    try:
+                        event = await asyncio.wait_for(
+                            bg_queue.get(), timeout=1.0
+                        )
+                    except asyncio.TimeoutError:
+                        event = None
+
+                    if event:
+                        kind = event[0]
+                        if kind == "wakeup":
+                            continue
+                        if kind == "hub_lost":
+                            reason = str(
+                                event[1] if len(event) > 1 else "hub_lost"
+                            )
+                            logger.warning(
+                                "Background tick collector hub lost: %s",
+                                reason,
+                            )
+                            await self._set_bg_collector_status(
+                                state="reconnecting",
+                                collecting=False,
+                                instrument=active_instrument,
+                                contract_id=contract_id,
+                                error=reason,
+                            )
+                            needs_backoff = True
+                            break
+                        if kind == "trade":
+                            trade = trade_from_payload(event[2])
+                            if trade:
+                                try:
+                                    bg_store.append(
+                                        ts_100ns=timestamp_100ns(trade.timestamp),
+                                        price_ticks=int(trade.price_ticks),
+                                        volume=max(1, int(trade.volume)),
+                                        ts=trade.timestamp,
+                                    )
+                                    self._bg_collector_status["ticks_saved"] = (
+                                        int(
+                                            self._bg_collector_status.get(
+                                                "ticks_saved", 0
+                                            )
+                                        )
+                                        + 1
+                                    )
+                                    self._bg_collector_status["last_tick_at"] = (
+                                        trade.timestamp.isoformat()
+                                    )
+                                    dirty = True
+                                except OSError as exc:
+                                    logger.warning(
+                                        "Background tick append failed: %s",
+                                        exc,
+                                    )
+
+                    now_t = loop.time()
+                    if dirty and (now_t - last_flush) >= BG_COLLECTOR_FLUSH_SEC:
+                        try:
+                            bg_store.flush()
+                        except OSError as exc:
+                            logger.warning("Background tick flush failed: %s", exc)
+                        dirty = False
+                        last_flush = now_t
+
+                    if (now_t - last_health) >= SESSION_HEALTH_INTERVAL_SEC:
+                        healthy = await client.session_healthy()
+                        last_health = loop.time()
+                        if not healthy:
+                            logger.warning(
+                                "Background tick collector session unhealthy; reconnecting"
+                            )
+                            await self._set_bg_collector_status(
+                                state="reconnecting",
+                                collecting=False,
+                                instrument=active_instrument,
+                                contract_id=contract_id,
+                                error="Topstep session expired",
+                            )
+                            needs_backoff = True
+                            break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Background tick collector error: %s", exc)
+                await self._set_bg_collector_status(
+                    state="error",
+                    collecting=False,
+                    contract_id=None,
+                    error=str(exc),
+                )
+                needs_backoff = True
+            finally:
+                self._bg_queue = None
+                if bg_hub is not None:
+                    try:
+                        await asyncio.to_thread(bg_hub.stop)
+                    except Exception:
+                        pass
+                if bg_store is not None:
+                    try:
+                        bg_store.flush()
+                        bg_store.close()
+                    except OSError:
+                        pass
+                idle_ev.set()
+
+            if needs_backoff and not stop_ev.is_set() and not self._bg_collector_paused:
+                if connected_at is not None and (
+                    asyncio.get_running_loop().time() - connected_at
+                ) >= 30.0:
+                    backoff = BG_COLLECTOR_BACKOFF_MIN_SEC
+                await self._wait_bg_collector_retry(backoff)
+                backoff = min(backoff * 2.0, BG_COLLECTOR_BACKOFF_MAX_SEC)
+            else:
+                backoff = BG_COLLECTOR_BACKOFF_MIN_SEC
+
+    async def stop_async(self, resume_bg: bool = True):
         """Stop the active loop and market hub without blocking the loop."""
         if self.diag and self.running:
             self.diag.info("session_stop", mode=self.mode)
+        if not resume_bg:
+            self._suppress_bg_resume = True
         self.running = False
         if self.tick_store:
             try:
@@ -5424,6 +5881,11 @@ class ConnectionManager:
             except Exception:
                 pass
 
+        if resume_bg:
+            self._suppress_bg_resume = False
+            self._resume_bg_tick_collector()
+            await self._broadcast_bg_collector_status()
+
     def stop(self):
         """Synchronous stop helper."""
         if self.diag and self.running:
@@ -5444,6 +5906,8 @@ class ConnectionManager:
             except Exception:
                 pass
             self.market_hub = None
+        self._suppress_bg_resume = False
+        self._resume_bg_tick_collector()
 
 
 manager = ConnectionManager()
@@ -5455,8 +5919,10 @@ manager = ConnectionManager()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    manager.start_bg_tick_collector()
     yield
-    await manager.stop_async()
+    await manager.stop_bg_tick_collector()
+    await manager.stop_async(resume_bg=False)
     if manager.topstep:
         await manager.topstep.close()
 
@@ -5683,6 +6149,12 @@ async def set_strategy_mode_api(payload: StrategyModeRequest):
         return {"success": False, "error": str(e)}
 
 
+@app.get("/api/tick-collector")
+async def get_tick_collector_api():
+    """Always-on market-hours tick recording status."""
+    return {"success": True, **manager.bg_tick_collector_status()}
+
+
 @app.get("/api/strategy/instrument")
 async def get_instrument_api():
     return {"success": True, **instrument_status()}
@@ -5699,6 +6171,7 @@ async def set_instrument_api(payload: InstrumentRequest):
             "success": False,
             "error": "Stop the strategy before changing instrument / size",
         }
+    await manager._pause_bg_tick_collector()
     try:
         info = apply_instrument_profile(
             payload.instrument,
@@ -5707,7 +6180,7 @@ async def set_instrument_api(payload: InstrumentRequest):
         )
         if payload.size_scale is not None:
             _save_strategy_mode(STRATEGY_MODE, SIZE_SCALE)
-        # Clear Topstep client so next live start re-resolves the contract
+        # Clear Topstep client so next live start / bg collector re-resolves contract
         if manager.topstep:
             try:
                 await manager.topstep.close()
@@ -5718,6 +6191,8 @@ async def set_instrument_api(payload: InstrumentRequest):
         return {"success": True, **info}
     except (KeyError, ValueError) as e:
         return {"success": False, "error": str(e)}
+    finally:
+        manager._resume_bg_tick_collector()
 
 
 @app.get("/api/account")
