@@ -274,16 +274,12 @@ def _save_strategy_mode(mode: str, size_scale: int) -> None:
         pass
 
 
-def _peek_reference_atr_ticks() -> Optional[int]:
-    """Read current manual/history 5d ATR ticks for UI lot-preview calculations."""
-    try:
-        if ATR_MANUAL_PATH.exists():
-            raw = json.loads(ATR_MANUAL_PATH.read_text(encoding="utf-8"))
-            val = raw.get("atr_pts")
-            if val is not None and float(val) > 0:
-                return int(round(float(val) * 4.0))
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
-        pass
+def _today_eastern_str() -> str:
+    return datetime.now(EASTERN).date().isoformat()
+
+
+def _read_history_atr_ticks() -> tuple[Optional[int], int]:
+    """Read rolling N-day mean 15m ATR ticks from atr_daily.json."""
     try:
         if ATR_HISTORY_PATH.exists():
             raw = json.loads(ATR_HISTORY_PATH.read_text(encoding="utf-8"))
@@ -293,11 +289,60 @@ def _peek_reference_atr_ticks() -> Optional[int]:
                 for x in items
                 if isinstance(x, dict) and int(x.get("atr_ticks") or 0) > 0
             ]
-            if vals:
+            if len(vals) >= ATR_LOOKBACK_DAYS and ATR_LOOKBACK_DAYS > 0:
                 recent = vals[-ATR_LOOKBACK_DAYS:]
-                return int(round(sum(recent) / len(recent)))
+                return int(round(sum(recent) / len(recent))), len(vals)
+            return None, len(vals)
     except (OSError, json.JSONDecodeError, TypeError, ValueError):
         pass
+    return None, 0
+
+
+def _read_manual_atr_entry(
+    today: Optional[str] = None,
+) -> tuple[Optional[float], Optional[str]]:
+    """Read manual ATR override only if it was set for the given Eastern day."""
+    cur_day = today or _today_eastern_str()
+    try:
+        if ATR_MANUAL_PATH.exists():
+            raw = json.loads(ATR_MANUAL_PATH.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return None, None
+            val = raw.get("atr_pts")
+            saved_day = raw.get("date")
+            if (
+                val is not None
+                and float(val) > 0
+                and isinstance(saved_day, str)
+                and saved_day == cur_day
+            ):
+                return float(val), saved_day
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return None, None
+
+
+def _write_manual_atr_entry(
+    atr_pts: Optional[float], today: Optional[str] = None
+) -> Optional[str]:
+    """Persist same-day manual ATR override (or clear it)."""
+    saved_day = (today or _today_eastern_str()) if atr_pts is not None else None
+    ATR_MANUAL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    ATR_MANUAL_PATH.write_text(
+        json.dumps({"atr_pts": atr_pts, "date": saved_day}, indent=2),
+        encoding="utf-8",
+    )
+    return saved_day
+
+
+def _peek_reference_atr_ticks() -> Optional[int]:
+    """Read active 5d ATR ticks for UI lot-preview (atr_daily.json overrides manual)."""
+    hist_ticks, _ = _read_history_atr_ticks()
+    if hist_ticks is not None:
+        return hist_ticks
+    manual_pts, _ = _read_manual_atr_entry()
+    if manual_pts is not None:
+        return int(round(float(manual_pts) * 4.0))
     return None
 
 
@@ -736,6 +781,7 @@ class KTwoLot60Engine:
         self._cvd_bid: Optional[int] = None
         self._cvd_ask: Optional[int] = None
         self._manual_atr_pts: Optional[float] = None
+        self._manual_atr_date: Optional[str] = None
         self._atr_history: list[dict] = []
         self._atr_bar_key: Optional[tuple] = None
         self._atr_bar: Optional[list[int]] = None  # [high, low, close]
@@ -1138,45 +1184,61 @@ class KTwoLot60Engine:
         return prior_day_status(today, INSTRUMENT, engine_open)
 
     def _load_manual_atr(self):
-        if not ATR_MANUAL_PATH.exists():
-            return
-        try:
-            raw = json.loads(ATR_MANUAL_PATH.read_text(encoding="utf-8"))
-            pts = raw.get("atr_pts")
-            if pts is None:
-                self._manual_atr_pts = None
-            else:
-                self._manual_atr_pts = float(pts)
-        except (OSError, json.JSONDecodeError, TypeError, ValueError):
-            pass
+        pts, saved_day = _read_manual_atr_entry()
+        self._manual_atr_pts = pts
+        self._manual_atr_date = saved_day
 
     def _save_manual_atr(self):
-        ATR_MANUAL_PATH.parent.mkdir(parents=True, exist_ok=True)
-        ATR_MANUAL_PATH.write_text(
-            json.dumps({"atr_pts": self._manual_atr_pts}, indent=2),
-            encoding="utf-8",
+        self._manual_atr_date = _write_manual_atr_entry(
+            self._manual_atr_pts, self._manual_atr_date
         )
 
+    def _active_manual_atr_pts(self, today: Optional[str] = None) -> Optional[float]:
+        """Manual ATR applies only on the Eastern date it was set."""
+        if self._manual_atr_pts is None or not self._manual_atr_date:
+            return None
+        cur_day = today or self.session_date or _today_eastern_str()
+        if self._manual_atr_date != cur_day:
+            return None
+        return self._manual_atr_pts
+
     def set_manual_atr_pts(self, atr_pts: Optional[float]) -> dict:
-        """Set/clear manual 5-day mean ATR in points (ATR(14) on 15m RTH)."""
+        """Set/clear same-day manual 5-day mean ATR in points (ATR(14) on 15m RTH).
+
+        atr_daily.json history takes precedence whenever enough sessions exist.
+        """
         if atr_pts is None:
             self._manual_atr_pts = None
+            self._manual_atr_date = None
         else:
             pts = float(atr_pts)
             if pts <= 0:
                 raise ValueError("atr_pts must be > 0")
             self._manual_atr_pts = pts
+            self._manual_atr_date = _today_eastern_str()
         self._save_manual_atr()
+        hist_ticks = self._history_atr_ticks()
+        look_ticks = self._lookback_atr_ticks()
+        active_manual = self._active_manual_atr_pts()
         tp1 = self._effective_tp1_ticks()
         return {
-            "atr_pts": self._manual_atr_pts,
+            "atr_pts": active_manual,
+            "manual_pts": active_manual,
+            "manual_date": self._manual_atr_date if active_manual is not None else None,
+            "history_pts": None if hist_ticks is None else hist_ticks / 4.0,
+            "history_days": len(self._atr_history),
+            "lookback_pts": None if look_ticks is None else look_ticks / 4.0,
+            "overridden_by_history": bool(
+                active_manual is not None and hist_ticks is not None
+            ),
             "tp1_ticks": tp1,
             "tp1_pts": None if tp1 is None else tp1 / 4.0,
             "source": self._atr_source(),
+            "warm": look_ticks is not None,
         }
 
     def _history_atr_ticks(self) -> Optional[int]:
-        """Mean of prior N session ATRs in ticks (ignores manual override)."""
+        """Mean of prior N session ATRs in ticks (from atr_daily.json)."""
         if ATR_MULT <= 0 or ATR_LOOKBACK_DAYS <= 0:
             return None
         if len(self._atr_history) < ATR_LOOKBACK_DAYS:
@@ -1188,10 +1250,14 @@ class KTwoLot60Engine:
         return int(round(float(np.mean(np.asarray(look)))))
 
     def _lookback_atr_ticks(self) -> Optional[int]:
-        """ATR ticks used for TP1 sizing (manual override wins)."""
-        if self._manual_atr_pts is not None:
-            return int(round(float(self._manual_atr_pts) * 4.0))
-        return self._history_atr_ticks()
+        """ATR ticks used for TP1/stop sizing (atr_daily.json wins over manual)."""
+        hist = self._history_atr_ticks()
+        if hist is not None:
+            return hist
+        manual = self._active_manual_atr_pts()
+        if manual is not None:
+            return int(round(float(manual) * 4.0))
+        return None
 
     def _session_atr_ticks(self) -> Optional[int]:
         """Developing Wilder ATR(14) on today's completed 15m RTH bars."""
@@ -1200,12 +1266,12 @@ class KTwoLot60Engine:
         return int(round(float(self._atr_wilder)))
 
     def _atr_source(self) -> str:
-        if self._manual_atr_pts is not None:
-            return "manual"
         if ATR_MULT <= 0 or ATR_LOOKBACK_DAYS <= 0:
             return "static"
-        if len(self._atr_history) >= ATR_LOOKBACK_DAYS:
+        if self._history_atr_ticks() is not None:
             return "history"
+        if self._active_manual_atr_pts() is not None:
+            return "manual"
         return "none"
 
     def _effective_tp1_ticks(self) -> Optional[int]:
@@ -1834,10 +1900,11 @@ class KTwoLot60Engine:
         ):
             sig_dir = 0
             sig_trig = 0
-            if self.state == State.ARMED_LONG and self.prev_price < prev_tpo_vah and price > prev_tpo_vah:
+            # Trade-through breakout: allow 1-tick step (vah-1 -> vah -> vah+1)
+            if self.state == State.ARMED_LONG and price > prev_tpo_vah:
                 sig_dir = 1
                 sig_trig = prev_tpo_vah
-            elif self.state == State.ARMED_SHORT and self.prev_price > prev_tpo_val and price < prev_tpo_val:
+            elif self.state == State.ARMED_SHORT and price < prev_tpo_val:
                 sig_dir = -1
                 sig_trig = prev_tpo_val
 
@@ -1920,15 +1987,15 @@ class KTwoLot60Engine:
         elif self.prev_price is None and self.tpo.poc > 0:
             self.origin = 1 if price > self.tpo.poc else (-1 if price < self.tpo.poc else 0)
 
-        # Stale outside TPO VA disarm (no reclaim-retest without fresh TPO POC cross)
+        # Stale outside TPO VA disarm (strictly outside, not on exact touch tick)
         if not self.position and self.tpo.vah > 0 and self.tpo.val > 0:
-            if self.state == State.ARMED_LONG and price >= self.tpo.vah:
+            if self.state == State.ARMED_LONG and price > self.tpo.vah:
                 self.state = State.FLAT
                 if self.diag:
                     self.diag.state_change(
                         State.FLAT.value, ts=ts, price=self._px(price), reason="stale_outside_tpo_vah"
                     )
-            elif self.state == State.ARMED_SHORT and price <= self.tpo.val:
+            elif self.state == State.ARMED_SHORT and price < self.tpo.val:
                 self.state = State.FLAT
                 if self.diag:
                     self.diag.state_change(
@@ -2627,11 +2694,20 @@ class KTwoLot60Engine:
                 "reason": cvd_reason,
             },
             "atr": {
-                "manual_pts": self._manual_atr_pts,
+                "manual_pts": self._active_manual_atr_pts(),
+                "manual_date": (
+                    self._manual_atr_date
+                    if self._active_manual_atr_pts() is not None
+                    else None
+                ),
                 "lookback_pts": None if atr_ticks is None else atr_ticks / 4.0,
                 "lookback_ticks": atr_ticks,
                 "history_pts": (
                     None if hist_atr_ticks is None else hist_atr_ticks / 4.0
+                ),
+                "overridden_by_history": bool(
+                    self._active_manual_atr_pts() is not None
+                    and hist_atr_ticks is not None
                 ),
                 "session_pts": (
                     None if session_atr_ticks is None
@@ -4023,7 +4099,7 @@ class ConnectionManager:
                 "status": status,
             }
 
-        # No engine yet — write the same file the engine loads on start
+        # No engine yet — write same-day manual file; atr_daily.json still wins
         if atr_pts is None:
             saved = None
         else:
@@ -4031,24 +4107,35 @@ class ConnectionManager:
             if pts <= 0:
                 raise ValueError("atr_pts must be > 0")
             saved = pts
-        ATR_MANUAL_PATH.parent.mkdir(parents=True, exist_ok=True)
-        ATR_MANUAL_PATH.write_text(
-            json.dumps({"atr_pts": saved}, indent=2),
-            encoding="utf-8",
-        )
+        saved_day = _write_manual_atr_entry(saved)
+        hist_ticks, hist_days = _read_history_atr_ticks()
+        if hist_ticks is not None:
+            eff_ticks = hist_ticks
+            source = "history"
+        elif saved is not None:
+            eff_ticks = int(round(saved * 4.0))
+            source = "manual"
+        else:
+            eff_ticks = None
+            source = "none"
         tp1 = None
-        if saved is not None and ATR_MULT > 0:
-            mean_ticks = int(round(saved * 4.0))
-            raw = int(round(mean_ticks * ATR_MULT))
-            raw = max(TP1_MIN_TICKS, min(TP1_MAX_TICKS, raw))
-            tp1 = raw
+        if eff_ticks is not None and ATR_MULT > 0:
+            raw = int(round(eff_ticks * ATR_MULT))
+            tp1 = max(TP1_MIN_TICKS, min(TP1_MAX_TICKS, raw))
         _apply_size_scale(SIZE_SCALE)
         return {
             "success": True,
             "atr_pts": saved,
+            "manual_pts": saved,
+            "manual_date": saved_day,
+            "history_pts": None if hist_ticks is None else hist_ticks / 4.0,
+            "history_days": hist_days,
+            "lookback_pts": None if eff_ticks is None else eff_ticks / 4.0,
+            "overridden_by_history": bool(saved is not None and hist_ticks is not None),
             "tp1_ticks": tp1,
             "tp1_pts": None if tp1 is None else tp1 / 4.0,
-            "source": "manual" if saved is not None else "none",
+            "source": source,
+            "warm": eff_ticks is not None,
             "champion": instrument_status(),
             "status": None,
         }
@@ -4104,27 +4191,33 @@ class ConnectionManager:
             st = self.engine.get_status()
             atr = st.get("atr") or {}
             return {"success": True, **atr, "status": st}
-        manual = None
-        if ATR_MANUAL_PATH.exists():
-            try:
-                raw = json.loads(ATR_MANUAL_PATH.read_text(encoding="utf-8"))
-                if raw.get("atr_pts") is not None:
-                    manual = float(raw["atr_pts"])
-            except (OSError, json.JSONDecodeError, TypeError, ValueError):
-                pass
+        hist_ticks, hist_days = _read_history_atr_ticks()
+        manual, manual_date = _read_manual_atr_entry()
+        if hist_ticks is not None:
+            eff_ticks = hist_ticks
+            source = "history"
+        elif manual is not None:
+            eff_ticks = int(round(manual * 4.0))
+            source = "manual"
+        else:
+            eff_ticks = None
+            source = "none"
         tp1 = None
-        if manual is not None and ATR_MULT > 0:
-            mean_ticks = int(round(manual * 4.0))
-            raw = int(round(mean_ticks * ATR_MULT))
+        if eff_ticks is not None and ATR_MULT > 0:
+            raw = int(round(eff_ticks * ATR_MULT))
             tp1 = max(TP1_MIN_TICKS, min(TP1_MAX_TICKS, raw))
         return {
             "success": True,
             "manual_pts": manual,
-            "lookback_pts": manual,
+            "manual_date": manual_date,
+            "history_pts": None if hist_ticks is None else hist_ticks / 4.0,
+            "history_days": hist_days,
+            "lookback_pts": None if eff_ticks is None else eff_ticks / 4.0,
+            "overridden_by_history": bool(manual is not None and hist_ticks is not None),
             "tp1_ticks": tp1,
             "tp1_pts": None if tp1 is None else tp1 / 4.0,
-            "source": "manual" if manual is not None else "none",
-            "warm": tp1 is not None,
+            "source": source,
+            "warm": eff_ticks is not None,
             "atr_timeframe": "15m RTH ATR(14)",
             "atr_mult": ATR_MULT,
             "atr_lookback_days": ATR_LOOKBACK_DAYS,

@@ -87,6 +87,10 @@ Multi-year 1s-bar testing on NQ (2010–2026, IS 2010–2021 / OOS 2022–2026) 
 **Always collect live ticks while `main.py` is running and CME futures are open.**
 Previously, prints were only persisted to `output/live/ticks/{instrument}/{day}.bin` while the strategy was started in live mode. A background tick collector now starts with FastAPI's lifespan and records `GatewayTrade` prints during CME Globex hours (Sun 18:00 ET → Fri 17:00 ET, pausing for the Mon–Thu 17:00–18:00 ET maintenance break) regardless of whether the strategy is stopped, paused, or running a replay/test. It yields cleanly (flushing and closing its `LiveTickStore` and SignalR hub) before live strategy mode takes over or an instrument switch runs, preventing duplicate ticks and Topstep token conflicts, and resumes automatically when live mode stops. Status is exposed at `GET /api/tick-collector` and shown in the dashboard header; toggleable via `ENABLE_BG_TICK_COLLECTOR` in `.env`.
 
+| 19 | 2026-12-11 |
+**`atr_daily.json` overrides same-day-only manual ATR; fix XFA tick touch-disarm; lower Combine default risk.**
+Late 2026 tick testing + a 3,616-session (2010–2026) NQ study showed three issues: (1) a stale `atr_manual.json` (55 pt) stayed active across days and overrode rolling 5-day `atr_daily.json` (85–111 pt in Dec 2026), making stops too tight; `atr_daily.json` now takes priority whenever 5+ sessions exist, and manual ATR is date-stamped (`date: YYYY-MM-DD` ET) so it applies only as a fallback on the day it is set (never leaking across days or into historical replays). (2) `XFA Breakout` disarmed on the exact touch tick (`price >= tpo.vah` / `<= tpo.val`) and required a 2-tick jump (`prev_price < vah and price > vah`), missing almost every tick-by-tick breakout; it now triggers on `price > prev_tpo_vah` / `< prev_tpo_val` while armed and disarms only strictly outside VA. (3) `Combine VWAP` default risk is lowered from scale 3 ($500 MNQ, 26.8% 16-yr $50k Combine pass rate) to scale 2 ($350 MNQ, 35.7% pass rate); keeping Trade #2 after a loss is preserved because cutting it halved 16-year profit (+171R → +85R).
+
 ---
 
 ## Proposed, awaiting review

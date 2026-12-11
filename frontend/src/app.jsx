@@ -441,14 +441,25 @@ function App() {
       if (data.champion) setInstrumentInfo(data.champion);
       if (data.status) setStatus(data.status);
       if (clear) setAtrInput('');
-      else setAtrInput(String(data.atr_pts));
+      else if (data.atr_pts != null) setAtrInput(String(data.atr_pts));
       const pts = data.atr_pts;
+      const look = data.lookback_pts;
       const tp1 = data.tp1_pts;
-      showToast(
-        pts == null
-          ? '5d ATR cleared'
-          : `5d ATR ${Number(pts).toFixed(2)} pt → TP1 ${Number(tp1 || 0).toFixed(2)} pt`
-      );
+      if (pts == null) {
+        showToast(
+          look != null
+            ? `Manual ATR cleared · using atr_daily (${Number(look).toFixed(1)} pt)`
+            : '5d ATR cleared'
+        );
+      } else if (data.overridden_by_history && look != null) {
+        showToast(
+          `Saved today-only manual ATR (${Number(pts).toFixed(1)} pt) — atr_daily (${Number(look).toFixed(1)} pt) overrides`
+        );
+      } else {
+        showToast(
+          `5d ATR ${Number(pts).toFixed(2)} pt (today only) → TP1 ${Number(tp1 || 0).toFixed(2)} pt`
+        );
+      }
     } catch (e) {
       showToast(String(e.message || e), true);
     } finally {
@@ -588,10 +599,13 @@ function App() {
           setAtrInfo((prev) => ({
             ...(prev || {}),
             manual_pts: msg.atr_pts,
-            lookback_pts: msg.atr_pts,
+            manual_date: msg.manual_date ?? null,
+            lookback_pts: msg.lookback_pts ?? prev?.lookback_pts ?? msg.atr_pts,
+            history_pts: msg.history_pts ?? prev?.history_pts ?? null,
+            overridden_by_history: Boolean(msg.overridden_by_history),
             tp1_pts: msg.tp1_pts,
-            source: msg.atr_pts == null ? 'none' : 'manual',
-            warm: msg.tp1_pts != null,
+            source: msg.source || (msg.atr_pts == null ? 'none' : 'manual'),
+            warm: msg.warm ?? msg.tp1_pts != null,
           }));
           if (msg.atr_pts == null) setAtrInput('');
           else setAtrInput(String(msg.atr_pts));
@@ -1062,14 +1076,18 @@ function App() {
           <div className="atr-row">
             <label
               className="atr-label"
-              title="Mean of prior 5 sessions' ATR(14) on 15-minute RTH bars, in points"
+              title="Today-only manual fallback for 5-session 15m RTH ATR(14); atr_daily.json overrides whenever 5+ sessions exist"
             >
               5d ATR (pts)
               <input
                 type="number"
                 step="0.25"
                 min="0"
-                placeholder="e.g. 55"
+                placeholder={
+                  atrInfo?.history_pts != null
+                    ? `${Number(atrInfo.history_pts).toFixed(1)} auto`
+                    : 'today only'
+                }
                 value={atrInput}
                 onChange={(e) => setAtrInput(e.target.value)}
                 disabled={!connected || atrSaving}
@@ -1093,6 +1111,11 @@ function App() {
               Clear
             </button>
             <span className="atr-hint">
+              {atrInfo?.source === 'history' && atrInfo?.lookback_pts != null
+                ? `atr_daily ${Number(atrInfo.lookback_pts).toFixed(1)} pt · `
+                : atrInfo?.source === 'manual' && atrInfo?.lookback_pts != null
+                  ? `manual today ${Number(atrInfo.lookback_pts).toFixed(1)} pt · `
+                  : ''}
               {strategyMode === 'combine_vwap'
                 ? `${instrument.toUpperCase()} 5d ATR → 1.0× stop / 1.5× TP (min ${Number(instrumentInfo?.min_atr5_pts ?? 12).toFixed(0)} pt)`
                 : strategyMode === 'xfa_breakout'

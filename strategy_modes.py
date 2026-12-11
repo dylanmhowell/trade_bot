@@ -68,7 +68,7 @@ STRATEGY_MODES: dict[str, dict[str, Any]] = {
             "Topstep Combine mode: trade-through breakout across RTH VWAP ± 1.5σ; "
             "1.0× ATR5 stop, 1.5× ATR5 target, max 2 trades/day, $1,450 daily profit cap."
         ),
-        "default_size_scale": 3,  # $500 risk on MNQ (Combine optimal $350-$500)
+        "default_size_scale": 2,  # $350 risk on MNQ (higher 16-yr $50k Combine pass rate than $500)
         "entry_start": (10, 15),
         "entry_end": (15, 0),
         "add_cutoff": None,
