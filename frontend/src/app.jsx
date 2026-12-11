@@ -60,6 +60,8 @@ function App() {
   const [sizeScale, setSizeScale] = useState(1);
   const [instrumentInfo, setInstrumentInfo] = useState(null);
   const [instrumentBusy, setInstrumentBusy] = useState(false);
+  const [strategyMode, setStrategyMode] = useState('value_area');
+  const [strategyModeBusy, setStrategyModeBusy] = useState(false);
   const [cvdSlopeFilter, setCvdSlopeFilter] = useState(false);
   const [cvdDivFilter, setCvdDivFilter] = useState(false);
   const [cvdBusy, setCvdBusy] = useState(false);
@@ -114,6 +116,9 @@ function App() {
         if (cancelled || !instData.success) return;
         const inst = (instData.instrument || 'mnq').toLowerCase();
         setInstrument(inst);
+        if (instData.strategy_mode) {
+          setStrategyMode(String(instData.strategy_mode).toLowerCase());
+        }
         setEnabledInstruments(
           Array.isArray(instData.enabled) && instData.enabled.length
             ? instData.enabled.map((x) => String(x).toLowerCase())
@@ -228,6 +233,35 @@ function App() {
       nextEnabled:
         enableMode === 'both' ? ['mnq', 'mes'] : enabledInstruments,
     });
+  };
+
+  const switchStrategyMode = async (nextMode) => {
+    if (running || strategyModeBusy || nextMode === strategyMode) return;
+    setStrategyModeBusy(true);
+    try {
+      const res = await fetch('/api/strategy/mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ strategy_mode: nextMode }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        showToast(data.error || 'Strategy mode update failed', true);
+        return;
+      }
+      const activeMode = String(data.strategy_mode || nextMode).toLowerCase();
+      setStrategyMode(activeMode);
+      setSizeScale(Math.max(1, Math.min(4, Number(data.size_scale) || 1)));
+      setInstrumentInfo(data);
+      const risk$ = Number(data.target_risk_dollars ?? data.stop_risk_dollars ?? 0);
+      showToast(
+        `${data.strategy_mode_label || activeMode} · $${risk$.toFixed(0)} risk · ${Number(data.lots) || '—'} lots`
+      );
+    } catch (e) {
+      showToast(String(e.message || e), true);
+    } finally {
+      setStrategyModeBusy(false);
+    }
   };
 
   const changeSizeScale = (scale) => {
@@ -394,6 +428,7 @@ function App() {
         return;
       }
       setAtrInfo(data);
+      if (data.champion) setInstrumentInfo(data.champion);
       if (data.status) setStatus(data.status);
       if (clear) setAtrInput('');
       else setAtrInput(String(data.atr_pts));
@@ -454,6 +489,12 @@ function App() {
             poc: msg.status?.profile?.poc ?? null,
             vah: msg.status?.profile?.vah ?? null,
             val: msg.status?.profile?.val ?? null,
+            vwap: msg.status?.vwap?.vwap ?? null,
+            vwapUpper: msg.status?.vwap?.upper ?? null,
+            vwapLower: msg.status?.vwap?.lower ?? null,
+            tpoPoc: msg.status?.tpo?.poc ?? null,
+            tpoVah: msg.status?.tpo?.vah ?? null,
+            tpoVal: msg.status?.tpo?.val ?? null,
           },
         ]);
         break;
@@ -603,6 +644,7 @@ function App() {
     send({
       command: 'start',
       mode,
+      strategy_mode: strategyMode,
       session_date: mode === 'replay' ? sessionDate : undefined,
       speed: mode === 'replay' ? speed : undefined,
     });
@@ -678,17 +720,25 @@ function App() {
     (mode !== 'replay' || Boolean(sessionDate));
   const liveSession = resolveTopstepSession(topstepSession, status);
 
+  const activeStrategyMode = status?.strategy_mode || strategyMode || 'value_area';
+  const activeStrategyLabel =
+    activeStrategyMode === 'combine_vwap'
+      ? 'Combine VWAP'
+      : activeStrategyMode === 'xfa_breakout'
+        ? 'XFA Breakout'
+        : 'Value Area';
+
   return (
     <div className="app">
       <header className="topbar">
         <div className="brand">
-          <h1>Dillybar's Value Area Trade Bot</h1>
+          <h1>Dillybar&apos;s Trade Bot · {activeStrategyLabel}</h1>
           <p>
             {(instrumentInfo?.instrument || instrument || 'mnq').toUpperCase()}
             {enableMode === 'both' ? ' (+both on)' : ''}{' '}
-            value-area · times in Eastern · entries 10:15–15:00 ET · flatten by 16:00 ET
+            · {instrumentInfo?.strategy_rules?.session || 'entries 10:15–15:00 ET · flatten by 16:00 ET'}
             {instrumentInfo
-              ? ` · stop ${Number(instrumentInfo.stop_pts).toFixed(0)}pt · push ${Number(instrumentInfo.push_pts).toFixed(0)}pt · $${Number(instrumentInfo.stop_risk_dollars || instrumentInfo.target_risk_dollars || 0).toFixed(0)} risk (${Number(instrumentInfo.lots) || '—'} lots)`
+              ? ` · stop ~${Number(instrumentInfo.stop_pts).toFixed(0)}pt · $${Number(instrumentInfo.target_risk_dollars || instrumentInfo.stop_risk_dollars || 0).toFixed(0)} risk (${Number(instrumentInfo.lots) || '—'} lots)`
               : ''}
           </p>
         </div>
@@ -729,6 +779,48 @@ function App() {
 
       <section className="panel controls">
         <div className="mode-block">
+          <div className="strategy-mode-row">
+            <div
+              className="mode-switch strategy-mode-switch"
+              role="group"
+              aria-label="Trading strategy mode"
+            >
+              {[
+                {
+                  id: 'value_area',
+                  label: 'Value Area',
+                  title: 'Existing tick Value Area fade (POC cross → VAH short / VAL long, ATR5×0.75 TP1 + runner)',
+                },
+                {
+                  id: 'combine_vwap',
+                  label: 'Combine VWAP',
+                  title: 'Topstep Combine mode: RTH VWAP ±1.5σ breakout, 1× ATR stop, 1.5× ATR TP, max 2 trades/day, $1,450 day profit cap',
+                },
+                {
+                  id: 'xfa_breakout',
+                  label: 'XFA Breakout',
+                  title: 'Funded XFA mode: 30m TPO VA breakout aligned with VWAP + 15m slope, BE + VWAP trail to 16:00 ET, +1.5R 0.5× house-money pyramid',
+                },
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`mode-btn ${
+                    strategyMode === opt.id ? `active strategy-${opt.id}` : ''
+                  }`}
+                  disabled={running || strategyModeBusy || instrumentBusy}
+                  onClick={() => switchStrategyMode(opt.id)}
+                  title={opt.title}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <span className="strategy-mode-desc">
+              {instrumentInfo?.strategy_rules?.setup || ''}
+            </span>
+          </div>
+
           <div className="mode-switch" role="group" aria-label="Enabled instruments">
             {[
               { id: 'mnq', label: 'MNQ', title: 'Enable MNQ only' },
@@ -786,9 +878,13 @@ function App() {
                   ]
               ).toFixed(0)}{' '}
               · {Number(instrumentInfo?.lots ?? '—')} lots
-              {Number(instrumentInfo?.runner_lots) > 0
-                ? ` (${Number(instrumentInfo.tp1_lots)}@TP1 + ${Number(instrumentInfo.runner_lots)} runner)`
-                : ' (1@TP1)'}
+              {strategyMode === 'combine_vwap'
+                ? ' (ATR-sized · $1,450 cap)'
+                : strategyMode === 'xfa_breakout'
+                  ? ` (ATR-sized + ${Math.max(1, Math.round((Number(instrumentInfo?.lots) || 1) * 0.5))} pyr @ +1.5R)`
+                  : Number(instrumentInfo?.runner_lots) > 0
+                    ? ` (${Number(instrumentInfo.tp1_lots)}@TP1 + ${Number(instrumentInfo.runner_lots)} runner)`
+                    : ' (1@TP1)'}
             </span>
             <input
               className="runner-slider size-scale-slider"
@@ -882,48 +978,50 @@ function App() {
             </p>
           )}
 
-          <div className="cvd-row" role="group" aria-label="CVD entry filters">
-            <span className="cvd-label">CVD filters (5m)</span>
-            <button
-              type="button"
-              className={`mode-btn ${cvdSlopeFilter ? 'active' : ''}`}
-              disabled={!connected || cvdBusy}
-              onClick={() =>
-                saveCvdFilters({ slope: !cvdSlopeFilter, div: cvdDivFilter })
-              }
-              title="Require CVD slope aligned with trade direction over 5 minutes"
-            >
-              Slope
-            </button>
-            <button
-              type="button"
-              className={`mode-btn ${cvdDivFilter ? 'active' : ''}`}
-              disabled={!connected || cvdBusy}
-              onClick={() =>
-                saveCvdFilters({ slope: cvdSlopeFilter, div: !cvdDivFilter })
-              }
-              title="Require supportive CVD swing divergence over 5 minutes"
-            >
-              Div
-            </button>
-            <span className="atr-hint">
-              {status?.cvd
-                ? `samples ${status.cvd.samples || 0}${
-                    status.cvd.slope_aligned == null
-                      ? ''
-                      : status.cvd.slope_aligned
-                        ? ' · slope+'
-                        : ' · slope−'
-                  }${
-                    status.cvd.swing_div === 1
-                      ? ' · div+'
-                      : status.cvd.swing_div === -1
-                        ? ' · div−'
-                        : ''
-                  }`
-                : 'Lee-Ready from live bid/ask + prints'}
-            </span>
-          </div>
+          {strategyMode === 'value_area' && (
+            <div className="cvd-row" role="group" aria-label="CVD entry filters">
+              <span className="cvd-label">CVD filters (5m)</span>
+              <button
+                type="button"
+                className={`mode-btn ${cvdSlopeFilter ? 'active' : ''}`}
+                disabled={!connected || cvdBusy}
+                onClick={() =>
+                  saveCvdFilters({ slope: !cvdSlopeFilter, div: cvdDivFilter })
+                }
+                title="Require CVD slope aligned with trade direction over 5 minutes"
+              >
+                Slope
+              </button>
+              <button
+                type="button"
+                className={`mode-btn ${cvdDivFilter ? 'active' : ''}`}
+                disabled={!connected || cvdBusy}
+                onClick={() =>
+                  saveCvdFilters({ slope: cvdSlopeFilter, div: !cvdDivFilter })
+                }
+                title="Require supportive CVD swing divergence over 5 minutes"
+              >
+                Div
+              </button>
+              <span className="atr-hint">
+                {status?.cvd
+                  ? `samples ${status.cvd.samples || 0}${
+                      status.cvd.slope_aligned == null
+                        ? ''
+                        : status.cvd.slope_aligned
+                          ? ' · slope+'
+                          : ' · slope−'
+                    }${
+                      status.cvd.swing_div === 1
+                        ? ' · div+'
+                        : status.cvd.swing_div === -1
+                          ? ' · div−'
+                          : ''
+                    }`
+                  : 'Lee-Ready from live bid/ask + prints'}
+              </span>
+            </div>
+          )}
 
           <div className="atr-row">
             <label
@@ -959,17 +1057,25 @@ function App() {
               Clear
             </button>
             <span className="atr-hint">
-              {instrument.toUpperCase()} ATR(14) · 15m RTH · TP1 = 0.75×
-              {atrInfo?.tp1_pts != null
-                ? ` → ${Number(atrInfo.tp1_pts).toFixed(1)} pt`
-                : status?.atr?.tp1_pts != null
-                  ? ` → ${Number(status.atr.tp1_pts).toFixed(1)} pt`
-                  : ' (enter to size TP1)'}
-              {status?.atr?.tp1_dollars != null
-                ? ` ($${Number(status.atr.tp1_dollars).toFixed(0)})`
-                : atrInfo?.tp1_pts != null && instrumentInfo?.tick_value
-                  ? ` ($${(Number(atrInfo.tp1_pts) * 4 * Number(instrumentInfo.tick_value)).toFixed(0)})`
-                  : ''}
+              {strategyMode === 'combine_vwap'
+                ? `${instrument.toUpperCase()} 5d ATR → 1.0× stop / 1.5× TP (min ${Number(instrumentInfo?.min_atr5_pts ?? 12).toFixed(0)} pt)`
+                : strategyMode === 'xfa_breakout'
+                  ? `${instrument.toUpperCase()} 5d ATR → 1.0× stop / VWAP trail / +1.5R pyr (min ${Number(instrumentInfo?.min_atr5_pts ?? 12).toFixed(0)} pt)`
+                  : (
+                    <>
+                      {instrument.toUpperCase()} ATR(14) · 15m RTH · TP1 = 0.75×
+                      {atrInfo?.tp1_pts != null
+                        ? ` → ${Number(atrInfo.tp1_pts).toFixed(1)} pt`
+                        : status?.atr?.tp1_pts != null
+                          ? ` → ${Number(status.atr.tp1_pts).toFixed(1)} pt`
+                          : ' (enter to size TP1)'}
+                      {status?.atr?.tp1_dollars != null
+                        ? ` ($${Number(status.atr.tp1_dollars).toFixed(0)})`
+                        : atrInfo?.tp1_pts != null && instrumentInfo?.tick_value
+                          ? ` ($${(Number(atrInfo.tp1_pts) * 4 * Number(instrumentInfo.tick_value)).toFixed(0)})`
+                          : ''}
+                    </>
+                  )}
             </span>
           </div>
           <div className="atr-row">
@@ -1162,7 +1268,7 @@ function App() {
         </>
       )}
 
-      {status?.profile && (
+      {activeStrategyMode === 'value_area' && status?.profile && (
         <section className="panel profile-panel">
           <h3 className="section-title">Value area profile</h3>
           <div className="profile-row">
@@ -1177,6 +1283,84 @@ function App() {
             <div className="profile-item">
               <span>VAL</span>
               <strong>${status.profile.val.toFixed(2)}</strong>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {activeStrategyMode === 'combine_vwap' && status?.vwap && (
+        <section className="panel profile-panel">
+          <h3 className="section-title">Combine VWAP bands (±1.5σ)</h3>
+          <div className="profile-row">
+            <div className="profile-item">
+              <span>VWAP</span>
+              <strong>{Number(status.vwap.vwap).toFixed(2)}</strong>
+            </div>
+            <div className="profile-item">
+              <span>+1.5σ Long</span>
+              <strong>
+                {status.vwap.upper != null ? Number(status.vwap.upper).toFixed(2) : '—'}
+              </strong>
+            </div>
+            <div className="profile-item">
+              <span>−1.5σ Short</span>
+              <strong>
+                {status.vwap.lower != null ? Number(status.vwap.lower).toFixed(2) : '—'}
+              </strong>
+            </div>
+            <div className="profile-item">
+              <span>Band Width</span>
+              <strong>{Number(status.vwap.band_dist_pts || 0).toFixed(1)} pt</strong>
+            </div>
+            <div className="profile-item">
+              <span>Daily Cap</span>
+              <strong>
+                {status.daily_profit_cap_hit
+                  ? 'HIT ($1,450)'
+                  : `$${Math.max(0, 1450 - Number(status.daily_pnl || 0)).toFixed(0)} left`}
+              </strong>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {activeStrategyMode === 'xfa_breakout' && (status?.tpo || status?.vwap) && (
+        <section className="panel profile-panel">
+          <h3 className="section-title">XFA 30m TPO profile &amp; VWAP trend</h3>
+          <div className="profile-row">
+            <div className="profile-item">
+              <span>TPO POC</span>
+              <strong>
+                {status.tpo?.poc != null ? Number(status.tpo.poc).toFixed(2) : '—'}
+              </strong>
+            </div>
+            <div className="profile-item">
+              <span>TPO VAH</span>
+              <strong>
+                {status.tpo?.vah != null ? Number(status.tpo.vah).toFixed(2) : '—'}
+              </strong>
+            </div>
+            <div className="profile-item">
+              <span>TPO VAL</span>
+              <strong>
+                {status.tpo?.val != null ? Number(status.tpo.val).toFixed(2) : '—'}
+              </strong>
+            </div>
+            <div className="profile-item">
+              <span>RTH VWAP</span>
+              <strong>
+                {status.vwap?.vwap != null ? Number(status.vwap.vwap).toFixed(2) : '—'}
+              </strong>
+            </div>
+            <div className="profile-item">
+              <span>15m Slope</span>
+              <strong>
+                {status.vwap?.slope > 0
+                  ? '▲ Rising'
+                  : status.vwap?.slope < 0
+                    ? '▼ Falling'
+                    : '— Flat'}
+              </strong>
             </div>
           </div>
         </section>
@@ -1215,7 +1399,11 @@ function App() {
                 : 'Start the strategy to stream ticks.'}
             </div>
           ) : (
-            <PriceChart ticks={ticks} levels={status?.trade_levels} />
+            <PriceChart
+              ticks={ticks}
+              levels={status?.trade_levels}
+              strategyMode={activeStrategyMode}
+            />
           )}
         </div>
       </section>
@@ -1287,8 +1475,8 @@ function snapTick(price) {
   return Math.round(Number(price) * 4) / 4;
 }
 
-function PriceChart({ ticks, levels }) {
-  const domain = chartDomain(ticks, levels);
+function PriceChart({ ticks, levels, strategyMode = 'value_area' }) {
+  const domain = chartDomain(ticks, levels, strategyMode);
   return (
     <ResponsiveContainer width="100%" height="100%">
       <LineChart data={ticks} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
@@ -1327,39 +1515,127 @@ function PriceChart({ ticks, levels }) {
           dot={false}
           isAnimationActive={false}
         />
-        <Line
-          type="monotone"
-          dataKey="poc"
-          name="POC"
-          stroke="#f0b429"
-          strokeWidth={1.5}
-          strokeDasharray="4 3"
-          dot={false}
-          connectNulls
-          isAnimationActive={false}
-        />
-        <Line
-          type="monotone"
-          dataKey="vah"
-          name="VAH"
-          stroke="#3dd68c"
-          strokeWidth={1.5}
-          strokeDasharray="2 4"
-          dot={false}
-          connectNulls
-          isAnimationActive={false}
-        />
-        <Line
-          type="monotone"
-          dataKey="val"
-          name="VAL"
-          stroke="#ff6b7a"
-          strokeWidth={1.5}
-          strokeDasharray="2 4"
-          dot={false}
-          connectNulls
-          isAnimationActive={false}
-        />
+        {strategyMode === 'value_area' && (
+          <>
+            <Line
+              type="monotone"
+              dataKey="poc"
+              name="POC"
+              stroke="#f0b429"
+              strokeWidth={1.5}
+              strokeDasharray="4 3"
+              dot={false}
+              connectNulls
+              isAnimationActive={false}
+            />
+            <Line
+              type="monotone"
+              dataKey="vah"
+              name="VAH"
+              stroke="#3dd68c"
+              strokeWidth={1.5}
+              strokeDasharray="2 4"
+              dot={false}
+              connectNulls
+              isAnimationActive={false}
+            />
+            <Line
+              type="monotone"
+              dataKey="val"
+              name="VAL"
+              stroke="#ff6b7a"
+              strokeWidth={1.5}
+              strokeDasharray="2 4"
+              dot={false}
+              connectNulls
+              isAnimationActive={false}
+            />
+          </>
+        )}
+        {strategyMode === 'combine_vwap' && (
+          <>
+            <Line
+              type="monotone"
+              dataKey="vwap"
+              name="VWAP"
+              stroke="#f0b429"
+              strokeWidth={1.5}
+              strokeDasharray="4 3"
+              dot={false}
+              connectNulls
+              isAnimationActive={false}
+            />
+            <Line
+              type="monotone"
+              dataKey="vwapUpper"
+              name="+1.5σ"
+              stroke="#3dd68c"
+              strokeWidth={1.5}
+              strokeDasharray="2 4"
+              dot={false}
+              connectNulls
+              isAnimationActive={false}
+            />
+            <Line
+              type="monotone"
+              dataKey="vwapLower"
+              name="−1.5σ"
+              stroke="#ff6b7a"
+              strokeWidth={1.5}
+              strokeDasharray="2 4"
+              dot={false}
+              connectNulls
+              isAnimationActive={false}
+            />
+          </>
+        )}
+        {strategyMode === 'xfa_breakout' && (
+          <>
+            <Line
+              type="monotone"
+              dataKey="vwap"
+              name="VWAP Trail"
+              stroke="#a371f7"
+              strokeWidth={1.7}
+              dot={false}
+              connectNulls
+              isAnimationActive={false}
+            />
+            <Line
+              type="monotone"
+              dataKey="tpoPoc"
+              name="TPO POC"
+              stroke="#f0b429"
+              strokeWidth={1.4}
+              strokeDasharray="4 3"
+              dot={false}
+              connectNulls
+              isAnimationActive={false}
+            />
+            <Line
+              type="monotone"
+              dataKey="tpoVah"
+              name="TPO VAH"
+              stroke="#3dd68c"
+              strokeWidth={1.5}
+              strokeDasharray="2 4"
+              dot={false}
+              connectNulls
+              isAnimationActive={false}
+            />
+            <Line
+              type="monotone"
+              dataKey="tpoVal"
+              name="TPO VAL"
+              stroke="#ff6b7a"
+              strokeWidth={1.5}
+              strokeDasharray="2 4"
+              dot={false}
+              connectNulls
+              isAnimationActive={false}
+            />
+          </>
+        )}
         {levels?.entry != null && (
           <ReferenceLine
             y={levels.entry}
@@ -1373,7 +1649,11 @@ function PriceChart({ ticks, levels }) {
             y={levels.tp1}
             stroke="#3dd68c"
             strokeWidth={1.5}
-            label={{ value: 'TP1', fill: '#3dd68c', fontSize: 11 }}
+            label={{
+              value: strategyMode === 'combine_vwap' ? 'TP 1.5R' : 'TP1',
+              fill: '#3dd68c',
+              fontSize: 11,
+            }}
           />
         )}
         {levels?.runner != null && levels.runner_open && (
@@ -1384,12 +1664,36 @@ function PriceChart({ ticks, levels }) {
             label={{ value: 'Runner TP', fill: '#5b9cff', fontSize: 11 }}
           />
         )}
+        {levels?.pyramid_trigger != null && !levels.pyramid_done && (
+          <ReferenceLine
+            y={levels.pyramid_trigger}
+            stroke="#a371f7"
+            strokeDasharray="4 3"
+            label={{ value: 'Pyramid +1.5R', fill: '#a371f7', fontSize: 11 }}
+          />
+        )}
+        {levels?.pyramid_entry != null && levels.pyramid_open && (
+          <ReferenceLine
+            y={levels.pyramid_entry}
+            stroke="#a371f7"
+            strokeWidth={1.5}
+            label={{
+              value: `Pyr +${levels.pyramid_lots}`,
+              fill: '#a371f7',
+              fontSize: 11,
+            }}
+          />
+        )}
         {levels?.stop != null && levels.stop_open && (
           <ReferenceLine
             y={levels.stop}
             stroke="#ff6b7a"
             strokeWidth={1.5}
-            label={{ value: 'Stop', fill: '#ff6b7a', fontSize: 11 }}
+            label={{
+              value: levels.vwap_trail_armed ? 'VWAP Stop' : 'Stop',
+              fill: '#ff6b7a',
+              fontSize: 11,
+            }}
           />
         )}
       </LineChart>
@@ -1397,16 +1701,27 @@ function PriceChart({ ticks, levels }) {
   );
 }
 
-function chartDomain(ticks, levels) {
+function chartDomain(ticks, levels, strategyMode = 'value_area') {
   const vals = [];
   for (const t of ticks || []) {
     if (t.price != null) vals.push(t.price);
-    if (t.poc != null) vals.push(t.poc);
-    if (t.vah != null) vals.push(t.vah);
-    if (t.val != null) vals.push(t.val);
+    if (strategyMode === 'combine_vwap') {
+      if (t.vwap != null) vals.push(t.vwap);
+      if (t.vwapUpper != null) vals.push(t.vwapUpper);
+      if (t.vwapLower != null) vals.push(t.vwapLower);
+    } else if (strategyMode === 'xfa_breakout') {
+      if (t.vwap != null) vals.push(t.vwap);
+      if (t.tpoPoc != null) vals.push(t.tpoPoc);
+      if (t.tpoVah != null) vals.push(t.tpoVah);
+      if (t.tpoVal != null) vals.push(t.tpoVal);
+    } else {
+      if (t.poc != null) vals.push(t.poc);
+      if (t.vah != null) vals.push(t.vah);
+      if (t.val != null) vals.push(t.val);
+    }
   }
   if (levels) {
-    for (const key of ['entry', 'tp1', 'runner', 'stop']) {
+    for (const key of ['entry', 'tp1', 'runner', 'stop', 'pyramid_trigger', 'pyramid_entry']) {
       if (levels[key] != null) vals.push(levels[key]);
     }
   }
@@ -1482,6 +1797,7 @@ function RunnerTpControl({ levels, lastPrice, onCommit }) {
 }
 
 function RuleIndicators({ status }) {
+  const smode = status.strategy_mode || 'value_area';
   const inPosition = status.in_position;
   const armed = !!status.armed;
   const triggerSide = status.trigger_side;
@@ -1489,10 +1805,37 @@ function RuleIndicators({ status }) {
   const lastPrice = status.last_price;
   const canEnter = !!status.can_enter;
   const atr = status.atr || {};
+  const vwap = status.vwap || {};
+  const maxTrades = Number(status.max_daily_trades || 5);
+  const tradesUsed = Number(status.daily_trades || 0);
 
   let armDetail = 'Waiting for POC cross to arm';
   if (inPosition) {
-    armDetail = `In ${status.direction} — no new entries`;
+    const pyrText =
+      smode === 'xfa_breakout'
+        ? status.trade_levels?.pyramid_done
+          ? ' · pyramid active (0R floor)'
+          : status.trade_levels?.vwap_trail_armed
+            ? ' · BE + VWAP trail active'
+            : ' · trailing stop arms at +1R'
+        : '';
+    armDetail = `In ${status.direction} (${status.trade_levels?.lots || 0} lots)${pyrText}`;
+  } else if (smode === 'combine_vwap') {
+    if (status.daily_profit_cap_hit) {
+      armDetail = 'Daily profit cap ($1,450) reached — done for today';
+    } else if (armed && vwap.upper != null && vwap.lower != null) {
+      armDetail = `Inside VWAP ±1.5σ — breakout LONG > ${Number(vwap.upper).toFixed(2)} or SHORT < ${Number(vwap.lower).toFixed(2)}`;
+    } else {
+      armDetail = 'Waiting for price inside VWAP ±1.5σ before next breakout';
+    }
+  } else if (smode === 'xfa_breakout') {
+    if (armed && triggerSide === 'long' && triggerPrice != null) {
+      armDetail = `Armed LONG — breaks above TPO VAH ${triggerPrice.toFixed(2)} (needs VWAP & 15m slope ▲)`;
+    } else if (armed && triggerSide === 'short' && triggerPrice != null) {
+      armDetail = `Armed SHORT — breaks below TPO VAL ${triggerPrice.toFixed(2)} (needs VWAP & 15m slope ▼)`;
+    } else {
+      armDetail = 'Waiting for 30m TPO POC cross to arm breakout';
+    }
   } else if (armed && triggerSide === 'short' && triggerPrice != null) {
     armDetail = `Armed SHORT — fires on cross up through VAH ${triggerPrice.toFixed(2)}`;
   } else if (armed && triggerSide === 'long' && triggerPrice != null) {
@@ -1502,12 +1845,22 @@ function RuleIndicators({ status }) {
   }
 
   const lastVsTrigger =
-    armed && lastPrice != null && triggerPrice != null
+    armed && lastPrice != null && triggerPrice != null && smode !== 'combine_vwap'
       ? `Last ${lastPrice.toFixed(2)} · trigger ${triggerPrice.toFixed(2)}`
       : null;
 
   const tp1Label =
-    atr.tp1_pts != null ? `TP1 ${Number(atr.tp1_pts).toFixed(1)} pt` : 'TP1 —';
+    smode === 'combine_vwap'
+      ? atr.lookback_pts != null
+        ? `ATR5 ${Number(atr.lookback_pts).toFixed(1)} pt`
+        : 'ATR5 —'
+      : smode === 'xfa_breakout'
+        ? atr.lookback_pts != null
+          ? `ATR5 ${Number(atr.lookback_pts).toFixed(1)} pt`
+          : 'ATR5 —'
+        : atr.tp1_pts != null
+          ? `TP1 ${Number(atr.tp1_pts).toFixed(1)} pt`
+          : 'TP1 —';
   const atrSource =
     atr.source === 'manual'
       ? 'manual'
@@ -1520,26 +1873,34 @@ function RuleIndicators({ status }) {
   return (
     <section className="panel rules-panel">
       <div className="rules-header">
-        <h3 className="section-title">Rules</h3>
+        <h3 className="section-title">
+          Rules · {status.strategy_mode_label || 'Value Area'}
+        </h3>
         <span
           className={`rules-ready ${
-            status.entries_paused ? 'paused' : canEnter ? 'on' : ''
+            status.entries_paused || status.daily_profit_cap_hit
+              ? 'paused'
+              : canEnter
+                ? 'on'
+                : ''
           }`}
         >
-          {status.entries_paused
-            ? 'Entries paused'
-            : canEnter
-              ? 'Ready to fire'
-              : inPosition
-                ? 'In trade'
-                : 'Not ready'}
+          {status.daily_profit_cap_hit
+            ? 'Profit cap hit'
+            : status.entries_paused
+              ? 'Entries paused'
+              : canEnter
+                ? 'Ready to fire'
+                : inPosition
+                  ? 'In trade'
+                  : 'Not ready'}
         </span>
       </div>
       <div className="rules-grid">
         <RulePill
-          label="VA seeded"
+          label={smode === 'value_area' ? 'VA seeded' : 'Session seeded'}
           on={!!status.entries_enabled}
-          hint="Entries unlock after value area is built"
+          hint="Entries unlock after intraday profile / VWAP seeding completes"
         />
         <RulePill
           label={status.entries_paused ? 'Entries paused' : 'Entries live'}
@@ -1557,7 +1918,11 @@ function RuleIndicators({ status }) {
           hint={
             status.friday_blocked
               ? 'Blocked: no Friday entries'
-              : '10:15–15:00 ET'
+              : smode === 'xfa_breakout'
+                ? '10:15–14:00 ET (Fridays allowed)'
+                : smode === 'combine_vwap'
+                  ? '10:15–15:00 ET (Fridays allowed)'
+                  : '10:15–15:00 ET'
           }
           warn={!!status.friday_blocked}
         />
@@ -1566,56 +1931,140 @@ function RuleIndicators({ status }) {
           on={!!status.rth_active}
           hint="09:30–16:00 ET"
         />
-        <RulePill
-          label={
-            armed
-              ? triggerSide === 'short'
-                ? 'Armed SHORT @ VAH'
-                : 'Armed LONG @ VAL'
-              : 'Armed'
-          }
-          on={armed && !inPosition}
-          warn={inPosition}
-          hint={armDetail}
-        />
-        <RulePill
-          label="POC distance"
-          on={status.poc_distance_ok === true}
-          muted={status.poc_distance_ok == null}
-          hint="VA line must be ≥30 pts from POC"
-        />
+        {smode === 'combine_vwap' ? (
+          <>
+            <RulePill
+              label={armed ? 'Inside ±1.5σ' : 'Outside ±1.5σ'}
+              on={armed && !inPosition}
+              warn={inPosition}
+              hint={armDetail}
+            />
+            <RulePill
+              label="Band width"
+              on={status.poc_distance_ok === true}
+              muted={status.poc_distance_ok == null}
+              hint="1.5σ band distance must be ≥ 0.4× ATR5"
+            />
+            <RulePill
+              label={status.daily_profit_cap_hit ? 'Cap hit' : 'Cap <$1,450'}
+              on={!status.daily_profit_cap_hit}
+              warn={!!status.daily_profit_cap_hit}
+              hint="Auto-flattens & halts entries at +$1,450 to protect Topstep 50% consistency rule"
+            />
+            <RulePill
+              label={`Trades ${tradesUsed}/${maxTrades}`}
+              on={tradesUsed < maxTrades}
+              warn={tradesUsed >= maxTrades}
+              hint="Combine VWAP caps at 2 trades per day"
+            />
+          </>
+        ) : smode === 'xfa_breakout' ? (
+          <>
+            <RulePill
+              label={
+                armed
+                  ? triggerSide === 'long'
+                    ? 'Armed LONG @ TPO VAH'
+                    : 'Armed SHORT @ TPO VAL'
+                  : 'TPO Armed'
+              }
+              on={armed && !inPosition}
+              warn={inPosition}
+              hint={armDetail}
+            />
+            <RulePill
+              label="TPO distance"
+              on={status.poc_distance_ok === true}
+              muted={status.poc_distance_ok == null}
+              hint="TPO edge must be ≥ 0.5× ATR5 from TPO POC"
+            />
+            <RulePill
+              label={
+                vwap.slope > 0
+                  ? 'VWAP slope ▲'
+                  : vwap.slope < 0
+                    ? 'VWAP slope ▼'
+                    : 'VWAP slope —'
+              }
+              on={
+                (triggerSide === 'long' && vwap.slope > 0) ||
+                (triggerSide === 'short' && vwap.slope < 0) ||
+                (!armed && vwap.slope !== 0)
+              }
+              muted={vwap.slope === 0}
+              warn={
+                (triggerSide === 'long' && vwap.slope <= 0) ||
+                (triggerSide === 'short' && vwap.slope >= 0)
+              }
+              hint="15-minute RTH VWAP slope must align with breakout direction"
+            />
+            <RulePill
+              label={`Trades ${tradesUsed}/${maxTrades}`}
+              on={tradesUsed < maxTrades}
+              warn={tradesUsed >= maxTrades}
+              hint="XFA Breakout caps at 2 trades per day (adds before 14:00 ET)"
+            />
+          </>
+        ) : (
+          <>
+            <RulePill
+              label={
+                armed
+                  ? triggerSide === 'short'
+                    ? 'Armed SHORT @ VAH'
+                    : 'Armed LONG @ VAL'
+                  : 'Armed'
+              }
+              on={armed && !inPosition}
+              warn={inPosition}
+              hint={armDetail}
+            />
+            <RulePill
+              label="POC distance"
+              on={status.poc_distance_ok === true}
+              muted={status.poc_distance_ok == null}
+              hint="VA line must be ≥30 pts from POC"
+            />
+          </>
+        )}
         <RulePill
           label={tp1Label}
           on={!!atr.warm}
           muted={!atr.warm}
-          hint={`ATR(14) on 15m RTH · mean prior 5 days × 0.75 · ${atrSource}`}
-        />
-        <RulePill
-          label={
-            status.cvd?.slope_filter || status.cvd?.div_filter
-              ? `CVD ${[
-                  status.cvd.slope_filter ? 'slope' : null,
-                  status.cvd.div_filter ? 'div' : null,
-                ]
-                  .filter(Boolean)
-                  .join('+')}`
-              : 'CVD'
-          }
-          on={
-            !(status.cvd?.slope_filter || status.cvd?.div_filter) ||
-            status.cvd?.ok === true
-          }
-          muted={!(status.cvd?.slope_filter || status.cvd?.div_filter)}
-          warn={
-            (status.cvd?.slope_filter || status.cvd?.div_filter) &&
-            status.cvd?.ok === false
-          }
           hint={
-            status.cvd?.slope_filter || status.cvd?.div_filter
-              ? `${status.cvd.reason || ''} · samples ${status.cvd.samples || 0}`
-              : 'Optional 5m CVD slope / divergence entry filter'
+            smode === 'value_area'
+              ? `ATR(14) on 15m RTH · mean prior 5 days × 0.75 · ${atrSource}`
+              : `ATR(14) on 15m RTH · min ${Number(atr.min_atr5_pts || 12).toFixed(0)} pt · ${atrSource}`
           }
         />
+        {smode === 'value_area' && (
+          <RulePill
+            label={
+              status.cvd?.slope_filter || status.cvd?.div_filter
+                ? `CVD ${[
+                    status.cvd.slope_filter ? 'slope' : null,
+                    status.cvd.div_filter ? 'div' : null,
+                  ]
+                    .filter(Boolean)
+                    .join('+')}`
+                : 'CVD'
+            }
+            on={
+              !(status.cvd?.slope_filter || status.cvd?.div_filter) ||
+              status.cvd?.ok === true
+            }
+            muted={!(status.cvd?.slope_filter || status.cvd?.div_filter)}
+            warn={
+              (status.cvd?.slope_filter || status.cvd?.div_filter) &&
+              status.cvd?.ok === false
+            }
+            hint={
+              status.cvd?.slope_filter || status.cvd?.div_filter
+                ? `${status.cvd.reason || ''} · samples ${status.cvd.samples || 0}`
+                : 'Optional 5m CVD slope / divergence entry filter'
+            }
+          />
+        )}
         <RulePill
           label={priorGapLabel(status.prior_day)}
           on={status.prior_day?.gap === 'outside_value'}

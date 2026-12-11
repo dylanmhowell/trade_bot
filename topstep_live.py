@@ -252,6 +252,8 @@ def seed_value_area_from_bars(
     bars: list[dict],
     *,
     end_before: Optional[datetime] = None,
+    vwap: Any = None,
+    tpo: Any = None,
 ) -> tuple[Optional[tuple[int, int, int]], Optional[float], int]:
     """Fold OHLC bars into the developing VA.
 
@@ -298,6 +300,11 @@ def seed_value_area_from_bars(
                 if part > 0:
                     profile = value_area.add(tick, part) or profile
 
+        if vwap is not None:
+            vwap.add_bar(high, low, price_to_ticks(close), volume, ts)
+        if tpo is not None:
+            tpo.add_range(low, high, ts)
+
         last_close = close
         used += 1
 
@@ -309,6 +316,9 @@ def seed_value_area_from_ticks(
     ts_100ns: np.ndarray,
     prices: np.ndarray,
     volumes: np.ndarray,
+    *,
+    vwap: Any = None,
+    tpo: Any = None,
 ) -> tuple[Optional[tuple[int, int, int]], Optional[float], int]:
     """Fold stored live ticks into the developing VA (exact prints)."""
     from backtest_va import from_100ns
@@ -321,7 +331,12 @@ def seed_value_area_from_ticks(
         ts = from_100ns(int(ts_100ns[i])).astimezone(EASTERN)
         value_area.maybe_roll_day(ts)
         px = int(prices[i])
-        profile = value_area.add(px, int(volumes[i])) or profile
+        vol = int(volumes[i])
+        profile = value_area.add(px, vol) or profile
+        if vwap is not None:
+            vwap.add_tick(px, vol, ts)
+        if tpo is not None:
+            tpo.add_tick(px, ts)
         last_close = ticks_to_price(px)
         used += 1
     return profile, last_close, used

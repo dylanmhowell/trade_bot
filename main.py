@@ -23,6 +23,17 @@ from config import settings
 from cvd import CvdTracker
 from instruments import champion_params, lots_for_dollar_scale, price_window
 from live_log import LiveDiagLog
+from strategy_modes import (
+    DevelopingTpoProfile,
+    DevelopingVwapTracker,
+    dynamic_lots_for_atr_risk,
+    get_strategy_mode,
+    list_strategy_modes,
+    min_atr5_ticks_for_mode,
+    normalize_strategy_mode,
+    risk_steps_for_mode,
+    target_risk_for_mode,
+)
 from sweep import rth_profile_for_session as sweep_rth_profile
 from sweep import timestamp_100ns
 from live_tick_store import (
@@ -60,6 +71,7 @@ TOPSTEP_ENABLE_ORDERS = settings.topstep_enable_orders
 EASTERN = ZoneInfo("America/New_York")
 
 # Champion geometry — mutated by apply_instrument_profile() / size scale
+STRATEGY_MODE = "value_area"  # value_area | combine_vwap | xfa_breakout
 INSTRUMENT = "mnq"
 ENABLED_INSTRUMENTS: set[str] = {"mnq"}
 SIZE_SCALE = 2  # slider 1–4; dollars depend on instrument ladder
@@ -103,6 +115,7 @@ DATASETS_DIR = Path("output/datasets")
 ATR_HISTORY_PATH = Path("output/live/atr_daily.json")
 ATR_MANUAL_PATH = Path("output/live/atr_manual.json")
 PRIOR_SESSION_PATH = Path("output/live/prior_session.json")
+STRATEGY_MODE_PATH = Path("output/live/strategy_mode.json")
 # A print after this is too late to treat as the 09:30 open.
 OPEN_TRUST_END = clock(9, 32)
 ATR_SEED_DIR = Path("output/diag_regime")
@@ -226,26 +239,122 @@ def prior_day_status(
     return view
 
 
+def _load_saved_strategy_mode() -> tuple[str, Optional[int]]:
+    if not STRATEGY_MODE_PATH.exists():
+        return "value_area", None
+    try:
+        raw = json.loads(STRATEGY_MODE_PATH.read_text(encoding="utf-8"))
+        mode = normalize_strategy_mode(raw.get("strategy_mode"))
+        scale = raw.get("size_scale")
+        return mode, (int(scale) if scale is not None else None)
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return "value_area", None
+
+
+def _save_strategy_mode(mode: str, size_scale: int) -> None:
+    try:
+        STRATEGY_MODE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        STRATEGY_MODE_PATH.write_text(
+            json.dumps(
+                {"strategy_mode": mode, "size_scale": int(size_scale)},
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _peek_reference_atr_ticks() -> Optional[int]:
+    """Read current manual/history 5d ATR ticks for UI lot-preview calculations."""
+    try:
+        if ATR_MANUAL_PATH.exists():
+            raw = json.loads(ATR_MANUAL_PATH.read_text(encoding="utf-8"))
+            val = raw.get("atr_pts")
+            if val is not None and float(val) > 0:
+                return int(round(float(val) * 4.0))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        pass
+    try:
+        if ATR_HISTORY_PATH.exists():
+            raw = json.loads(ATR_HISTORY_PATH.read_text(encoding="utf-8"))
+            items = raw if isinstance(raw, list) else []
+            vals = [
+                int(x["atr_ticks"])
+                for x in items
+                if isinstance(x, dict) and int(x.get("atr_ticks") or 0) > 0
+            ]
+            if vals:
+                recent = vals[-ATR_LOOKBACK_DAYS:]
+                return int(round(sum(recent) / len(recent)))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return None
+
+
 def _apply_size_scale(scale: int) -> None:
-    """Map slider 1–4 onto the active instrument's dollar ladder → lots."""
+    """Map slider 1–4 onto the active strategy mode & instrument dollar ladder → lots."""
     global SIZE_SCALE, LOTS, TP1_LOTS, BASE_LOTS
     global BASE_RISK_DOLLARS, STOP_RISK_DOLLARS, TARGET_RISK_DOLLARS
     global RISK_STEPS_DOLLARS
     scale = max(1, min(4, int(scale)))
-    sizing = lots_for_dollar_scale(
-        INSTRUMENT, scale, stop_pts=STOP_TICKS / 4.0
-    )
     SIZE_SCALE = scale
-    LOTS = int(sizing["lots"])
-    TP1_LOTS = int(sizing["tp1_lots"])
-    base_sizing = lots_for_dollar_scale(
-        INSTRUMENT, 1, stop_pts=STOP_TICKS / 4.0
+
+    if STRATEGY_MODE == "value_area":
+        sizing = lots_for_dollar_scale(
+            INSTRUMENT, scale, stop_pts=STOP_TICKS / 4.0
+        )
+        LOTS = int(sizing["lots"])
+        TP1_LOTS = int(sizing["tp1_lots"])
+        base_sizing = lots_for_dollar_scale(
+            INSTRUMENT, 1, stop_pts=STOP_TICKS / 4.0
+        )
+        BASE_LOTS = int(base_sizing["lots"])
+        BASE_RISK_DOLLARS = float(sizing["base_risk_dollars"])
+        TARGET_RISK_DOLLARS = float(sizing["target_risk_dollars"])
+        STOP_RISK_DOLLARS = float(sizing["stop_risk_dollars"])
+        RISK_STEPS_DOLLARS = [float(x) for x in sizing["risk_steps_dollars"]]
+        return
+
+    steps = risk_steps_for_mode(STRATEGY_MODE, INSTRUMENT)
+    target = target_risk_for_mode(STRATEGY_MODE, INSTRUMENT, scale)
+    atr_ticks = _peek_reference_atr_ticks()
+    cfg = get_strategy_mode(STRATEGY_MODE)
+    dyn = dynamic_lots_for_atr_risk(
+        INSTRUMENT,
+        target,
+        atr_ticks,
+        stop_atr_mult=float(cfg.get("stop_atr_mult", 1.0)),
     )
-    BASE_LOTS = int(base_sizing["lots"])
-    BASE_RISK_DOLLARS = float(sizing["base_risk_dollars"])
-    TARGET_RISK_DOLLARS = float(sizing["target_risk_dollars"])
-    STOP_RISK_DOLLARS = float(sizing["stop_risk_dollars"])
-    RISK_STEPS_DOLLARS = [float(x) for x in sizing["risk_steps_dollars"]]
+    LOTS = int(dyn["lots"])
+    TP1_LOTS = LOTS
+    BASE_LOTS = 1
+    BASE_RISK_DOLLARS = float(steps[0])
+    TARGET_RISK_DOLLARS = float(target)
+    STOP_RISK_DOLLARS = float(dyn["actual_risk_dollars"])
+    RISK_STEPS_DOLLARS = [float(x) for x in steps]
+
+
+def apply_strategy_mode(
+    strategy_mode: str,
+    *,
+    size_scale: Optional[int] = None,
+    persist: bool = True,
+) -> dict:
+    """Switch active strategy mode (value_area | combine_vwap | xfa_breakout)."""
+    global STRATEGY_MODE
+    key = normalize_strategy_mode(strategy_mode)
+    cfg = get_strategy_mode(key)
+    STRATEGY_MODE = key
+    next_scale = (
+        int(size_scale)
+        if size_scale is not None
+        else int(cfg["default_size_scale"])
+    )
+    _apply_size_scale(next_scale)
+    if persist:
+        _save_strategy_mode(STRATEGY_MODE, SIZE_SCALE)
+    return instrument_status()
 
 
 def apply_instrument_profile(
@@ -299,32 +408,87 @@ def apply_instrument_profile(
     return instrument_status()
 
 
-def instrument_status() -> dict:
-    runner_lots = max(0, LOTS - TP1_LOTS)
-    stop_pts = STOP_TICKS / 4.0
-    push_pts = abs(OPP_PULL_TICKS) / 4.0
+def instrument_status(atr_ticks: Optional[int] = None) -> dict:
+    mode_cfg = get_strategy_mode(STRATEGY_MODE)
     point_value = TICK_CENTS * 4 / 100.0
-    push_label = (
-        "no runner push"
-        if OPP_PULL_TICKS == 0
-        else f"runner +{push_pts:g}pt beyond opp VA"
-    )
-    parts = [
-        f"ATR{ATR_LOOKBACK_DAYS}×{ATR_MULT:g}",
-        "BE@TP1" if MOVE_BE else "no BE",
-        push_label,
-        "no Friday" if NO_FRIDAY else "Fridays on",
-    ]
-    strategy_name = (
-        f"{INSTRUMENT.upper()} · {' · '.join(parts)}"
-    )
-    return {
-        "instrument": INSTRUMENT,
-        "enabled": sorted(ENABLED_INSTRUMENTS),
-        "both_enabled": ENABLED_INSTRUMENTS >= {"mnq", "mes"},
-        "symbol_search": TOPSTEP_SYMBOL_SEARCH,
-        "strategy_name": strategy_name,
-        "strategy_rules": {
+    ref_atr = atr_ticks if atr_ticks is not None else _peek_reference_atr_ticks()
+
+    if STRATEGY_MODE == "combine_vwap":
+        dyn = dynamic_lots_for_atr_risk(
+            INSTRUMENT,
+            TARGET_RISK_DOLLARS,
+            ref_atr,
+            stop_atr_mult=float(mode_cfg.get("stop_atr_mult", 1.0)),
+        )
+        lots = int(dyn["lots"])
+        tp1_lots = lots
+        runner_lots = 0
+        stop_ticks = int(dyn["stop_ticks"])
+        stop_pts = float(dyn["stop_pts"])
+        stop_risk_dollars = float(dyn["actual_risk_dollars"])
+        push_pts = 0.0
+        strategy_name = (
+            f"{INSTRUMENT.upper()} · Combine VWAP ±1.5σ · 1.0× ATR stop · "
+            f"1.5× ATR TP · $1,450 day cap"
+        )
+        rules = {
+            "setup": "Combine VWAP: trade-through breakout across RTH VWAP ± 1.5σ (band ≥ 0.4× ATR5)",
+            "tp1": "1.5 × prior 5d 15m ATR(14) fixed target (1-leg)",
+            "runner": "None (1-leg fixed 1.5R target)",
+            "stop": f"1.0 × ATR5 (~{stop_pts:g} pt · ${stop_risk_dollars:.0f} total risk · {lots} lots)",
+            "breakeven": "Off (fixed 1.5R exit)",
+            "friday": "Allowed",
+            "session": "Entries 10:15–15:00 ET · max 2 trades/day · flatten @ +$1,450 or 16:00 ET",
+        }
+    elif STRATEGY_MODE == "xfa_breakout":
+        dyn = dynamic_lots_for_atr_risk(
+            INSTRUMENT,
+            TARGET_RISK_DOLLARS,
+            ref_atr,
+            stop_atr_mult=float(mode_cfg.get("stop_atr_mult", 1.0)),
+        )
+        lots = int(dyn["lots"])
+        tp1_lots = lots
+        runner_lots = 0
+        stop_ticks = int(dyn["stop_ticks"])
+        stop_pts = float(dyn["stop_pts"])
+        stop_risk_dollars = float(dyn["actual_risk_dollars"])
+        push_pts = 0.0
+        add_lots = max(1, int(round(lots * float(mode_cfg.get("pyramid_size_frac", 0.5)))))
+        strategy_name = (
+            f"{INSTRUMENT.upper()} · XFA Breakout · 30m TPO + VWAP slope · "
+            f"VWAP trail + 0.5× pyramid @ +1.5R"
+        )
+        rules = {
+            "setup": "XFA Breakout: arm on 30m TPO POC cross, break TPO VAH (long) / VAL (short) aligned with RTH VWAP + 15m slope",
+            "tp1": "Uncapped — BE + developing VWAP trailing stop after +1.0R to 16:00 ET",
+            "runner": f"House-money pyramid: +{add_lots} lots (0.5×) at +1.5R before 14:00 ET, stop → +0.5R (0R floor)",
+            "stop": f"1.0 × ATR5 (~{stop_pts:g} pt · ${stop_risk_dollars:.0f} base risk · {lots} lots)",
+            "breakeven": "BE + VWAP trail at +1.0R",
+            "friday": "Allowed",
+            "session": "Entries & adds 10:15–14:00 ET · max 2 trades/day · flatten by 16:00 ET",
+        }
+    else:
+        lots = LOTS
+        tp1_lots = TP1_LOTS
+        runner_lots = max(0, LOTS - TP1_LOTS)
+        stop_ticks = STOP_TICKS
+        stop_pts = STOP_TICKS / 4.0
+        stop_risk_dollars = STOP_RISK_DOLLARS
+        push_pts = abs(OPP_PULL_TICKS) / 4.0
+        push_label = (
+            "no runner push"
+            if OPP_PULL_TICKS == 0
+            else f"runner +{push_pts:g}pt beyond opp VA"
+        )
+        parts = [
+            f"ATR{ATR_LOOKBACK_DAYS}×{ATR_MULT:g}",
+            "BE@TP1" if MOVE_BE else "no BE",
+            push_label,
+            "no Friday" if NO_FRIDAY else "Fridays on",
+        ]
+        strategy_name = f"{INSTRUMENT.upper()} · {' · '.join(parts)}"
+        rules = {
             "setup": "Value-area: arm on POC cross, enter VAH short / VAL long; disarm if price leaves VA without a fill (no reclaim retest)",
             "tp1": (
                 f"{ATR_MULT:g} × mean prior {ATR_LOOKBACK_DAYS}d "
@@ -335,8 +499,24 @@ def instrument_status() -> dict:
             "breakeven": "Move stop to entry after TP1" if MOVE_BE else "Off",
             "friday": "No new entries" if NO_FRIDAY else "Allowed",
             "session": "Entries 10:15–15:00 ET · flatten by 16:00 ET",
-        },
-        "stop_ticks": STOP_TICKS,
+        }
+
+    return {
+        "strategy_mode": STRATEGY_MODE,
+        "strategy_mode_label": mode_cfg["label"],
+        "available_modes": list_strategy_modes(INSTRUMENT),
+        "daily_profit_cap_dollars": mode_cfg["daily_profit_cap_dollars"],
+        "max_daily_trades": int(mode_cfg["max_daily_trades"]),
+        "uses_cvd": bool(mode_cfg["uses_cvd"]),
+        "uses_dynamic_atr_sizing": bool(mode_cfg["uses_dynamic_atr_sizing"]),
+        "min_atr5_pts": min_atr5_ticks_for_mode(STRATEGY_MODE, INSTRUMENT) / 4.0,
+        "instrument": INSTRUMENT,
+        "enabled": sorted(ENABLED_INSTRUMENTS),
+        "both_enabled": ENABLED_INSTRUMENTS >= {"mnq", "mes"},
+        "symbol_search": TOPSTEP_SYMBOL_SEARCH,
+        "strategy_name": strategy_name,
+        "strategy_rules": rules,
+        "stop_ticks": stop_ticks,
         "stop_pts": stop_pts,
         "tp1_fallback_pts": TP1_TICKS / 4.0,
         "opp_pull_ticks": OPP_PULL_TICKS,
@@ -345,8 +525,8 @@ def instrument_status() -> dict:
         "tick_cents": TICK_CENTS,
         "tick_value": TICK_CENTS / 100.0,
         "point_value": point_value,
-        "move_be": MOVE_BE,
-        "no_friday": NO_FRIDAY,
+        "move_be": MOVE_BE if STRATEGY_MODE == "value_area" else (STRATEGY_MODE == "xfa_breakout"),
+        "no_friday": bool(mode_cfg["no_friday"]) if STRATEGY_MODE != "value_area" else NO_FRIDAY,
         "atr_mult": ATR_MULT,
         "atr_lookback_days": ATR_LOOKBACK_DAYS,
         "tp1_min_pts": TP1_MIN_TICKS / 4.0,
@@ -354,17 +534,22 @@ def instrument_status() -> dict:
         "size_scale": SIZE_SCALE,
         "base_risk_dollars": BASE_RISK_DOLLARS,
         "target_risk_dollars": TARGET_RISK_DOLLARS,
-        "stop_risk_dollars": STOP_RISK_DOLLARS,
+        "stop_risk_dollars": stop_risk_dollars,
         "risk_steps_dollars": list(RISK_STEPS_DOLLARS),
         "base_lots": BASE_LOTS,
-        "lots": LOTS,
-        "tp1_lots": TP1_LOTS,
+        "lots": lots,
+        "tp1_lots": tp1_lots,
         "runner_lots": runner_lots,
     }
 
 
-# Apply env/default instrument at import
-apply_instrument_profile(getattr(settings, "instrument", "mnq") or "mnq")
+# Apply env/default instrument & persisted strategy mode at import
+_saved_mode, _saved_scale = _load_saved_strategy_mode()
+STRATEGY_MODE = _saved_mode
+apply_instrument_profile(
+    getattr(settings, "instrument", "mnq") or "mnq",
+    size_scale=_saved_scale,
+)
 
 
 # ============================================================================
@@ -412,11 +597,17 @@ class InstrumentRequest(BaseModel):
     size_scale: Optional[int] = None  # 1–4× base 2-lot risk
 
 
+class StrategyModeRequest(BaseModel):
+    strategy_mode: str  # value_area | combine_vwap | xfa_breakout
+    size_scale: Optional[int] = None
+
+
 class StartStrategyRequest(BaseModel):
     """Start test, replay, or live. Defaults match the dashboard live button."""
     mode: str = "live"
     session_date: Optional[str] = None
     speed: Union[str, float] = 50
+    strategy_mode: Optional[str] = None
 
 
 class State(Enum):
@@ -439,8 +630,9 @@ class Leg:
     open: bool = False
     target: int = 0
     stop: int = 0
-    kind: str = ""  # "tp1", "opp"
+    kind: str = ""  # "tp1", "opp", "vwap_tp", "trail", "pyramid"
     qty: int = 1  # contracts on this leg (scales with SIZE_SCALE)
+    entry_price: Optional[int] = None  # defaults to Position.entry_price
     filled_price: Optional[int] = None
     filled_time: Optional[datetime] = None
 
@@ -452,6 +644,14 @@ class Position:
     entry_time: Optional[datetime] = None
     legs: list = None
     gross_pnl_cents: int = 0
+    total_lots_entered: int = 0
+    stop_ticks: int = 0
+    best_price: int = 0
+    be_armed: bool = False
+    vwap_trail_armed: bool = False
+    pyramid_done: bool = False
+    base_qty: int = 0
+    last_broker_stop: Optional[int] = None
 
     def __post_init__(self):
         if self.legs is None:
@@ -482,9 +682,18 @@ class TradeSummary:
 class KTwoLot60Engine:
     """Real-time strategy engine for K_two_lot_60."""
 
-    def __init__(self, diag: Optional[LiveDiagLog] = None):
+    def __init__(
+        self,
+        diag: Optional[LiveDiagLog] = None,
+        strategy_mode: Optional[str] = None,
+    ):
+        self.strategy_mode = normalize_strategy_mode(
+            strategy_mode or STRATEGY_MODE
+        )
         self.state = State.FLAT
         self.profile = Profile()
+        self.vwap = DevelopingVwapTracker()
+        self.tpo = DevelopingTpoProfile()
         self.position: Optional[Position] = None
         self.origin = 0           # 1 = above POC, -1 = below POC
         self.prev_price: Optional[int] = None
@@ -496,6 +705,10 @@ class KTwoLot60Engine:
         self.entry_window_open = False
         self.rth_active = False
         self.friday_blocked = False
+        self._was_inside_vwap = False
+        self._cooldown_until: Optional[datetime] = None
+        self._daily_profit_cap_hit = False
+        self._entry_stop_ticks: Optional[int] = None
 
         # Statistics
         self.daily_trades: list[TradeSummary] = []
@@ -579,7 +792,33 @@ class KTwoLot60Engine:
             self._mark_equity(self._unrealized_cents())
             return actions
 
-        # Update crossing state
+        # Snapshot prior-tick VWAP & TPO before folding this tick (causal, zero lookahead)
+        prev_vwap_ticks = self.vwap.vwap_ticks
+        prev_vwap_std = self.vwap.std_ticks
+        prev_vwap_slope = self.vwap.slope
+        prev_tpo_poc = self.tpo.poc
+        prev_tpo_vah = self.tpo.vah
+        prev_tpo_val = self.tpo.val
+
+        self.vwap.add_tick(price, max(1, int(volume)), ts)
+        self.tpo.add_tick(price, ts)
+
+        if self.strategy_mode == "combine_vwap":
+            return self._on_tick_combine_vwap(
+                price, ts, prev_vwap_ticks, prev_vwap_std
+            )
+        if self.strategy_mode == "xfa_breakout":
+            return self._on_tick_xfa_breakout(
+                price,
+                ts,
+                prev_vwap_ticks,
+                prev_vwap_slope,
+                prev_tpo_poc,
+                prev_tpo_vah,
+                prev_tpo_val,
+            )
+
+        # Update crossing state (Value Area mode)
         self._update_crossing_state(price, ts)
 
         # Check for exits first
@@ -666,6 +905,11 @@ class KTwoLot60Engine:
             self.total_commission_cents = 0
             self._reset_atr_intraday(date)
             self.cvd.reset()
+            self.vwap.reset()
+            self.tpo.reset()
+            self._was_inside_vwap = False
+            self._cooldown_until = None
+            self._daily_profit_cap_hit = False
             if not self.position:
                 self.state = State.FLAT
                 self.origin = 0
@@ -676,10 +920,20 @@ class KTwoLot60Engine:
         if was_rth and not is_rth and self.session_date:
             self._finalize_day_atr(self.session_date)
 
-        entry_start = clock(ENTRY_HOUR, ENTRY_MINUTE)
-        self.friday_blocked = NO_FRIDAY and ts_et.weekday() == 4
+        mode_cfg = get_strategy_mode(self.strategy_mode)
+        if self.strategy_mode == "value_area":
+            entry_start = clock(ENTRY_HOUR, ENTRY_MINUTE)
+            entry_end = ENTRY_END
+            block_fri = NO_FRIDAY
+        else:
+            eh, em = mode_cfg["entry_start"]
+            xh, xm = mode_cfg["entry_end"]
+            entry_start = clock(eh, em)
+            entry_end = clock(xh, xm)
+            block_fri = bool(mode_cfg["no_friday"])
+        self.friday_blocked = block_fri and ts_et.weekday() == 4
         self.entry_window_open = (
-            entry_start <= t < ENTRY_END and not self.friday_blocked
+            entry_start <= t < entry_end and not self.friday_blocked
         )
         if self.diag:
             self.diag.entry_window(
@@ -986,9 +1240,12 @@ class KTwoLot60Engine:
         unrealized = 0
         for leg in self.position.legs:
             if leg.open:
-                ch = (ref_price - self.position.entry_price) * (
-                    self.position.direction
+                leg_entry = (
+                    leg.entry_price
+                    if leg.entry_price is not None
+                    else self.position.entry_price
                 )
+                ch = (ref_price - leg_entry) * self.position.direction
                 unrealized += ch * TICK_CENTS * max(1, int(leg.qty))
         return unrealized
 
@@ -1168,6 +1425,10 @@ class KTwoLot60Engine:
             direction=direction,
             entry_price=price,
             entry_time=ts,
+            total_lots_entered=LOTS,
+            stop_ticks=STOP_TICKS,
+            best_price=price,
+            base_qty=LOTS,
         )
         self.state = State.IN_POSITION
 
@@ -1177,6 +1438,7 @@ class KTwoLot60Engine:
         if tp1_ticks is None:
             tp1_ticks = TP1_TICKS
         self._entry_tp1_ticks = tp1_ticks
+        self._entry_stop_ticks = STOP_TICKS
 
         tp1_qty = max(1, int(TP1_LOTS))
         runner_qty = max(0, int(LOTS) - tp1_qty)
@@ -1187,6 +1449,7 @@ class KTwoLot60Engine:
         self.position.legs[0].stop = stop
         self.position.legs[0].kind = "tp1"
         self.position.legs[0].qty = tp1_qty
+        self.position.legs[0].entry_price = price
 
         # Leg 2: Opposite VA edge ± pull/push (skipped on 1-lot size)
         opp_target = self.profile.val if direction == -1 else self.profile.vah
@@ -1198,10 +1461,12 @@ class KTwoLot60Engine:
             self.position.legs[1].stop = stop
             self.position.legs[1].kind = "opp"
             self.position.legs[1].qty = runner_qty
+            self.position.legs[1].entry_price = price
         else:
             self.position.legs[1].open = False
             self.position.legs[1].qty = 0
             self.position.legs[1].kind = "opp"
+            self.position.legs[1].entry_price = None
 
         self.total_commission_cents += LOTS * COMMISSION_CENTS
 
@@ -1261,43 +1526,615 @@ class KTwoLot60Engine:
         }
 
     def sync_entry_fill_price(self, fill_ticks: int) -> Optional[list[dict]]:
-        """Re-anchor entry, TP1, and stop to the actual broker fill price."""
+        """Re-anchor entry, targets, and stop to the actual broker fill price."""
         pos = self.position
         if not pos or pos.direction == 0:
             return None
-        tp1_ticks = self._entry_tp1_ticks or self._effective_tp1_ticks() or TP1_TICKS
+        stop_dist = pos.stop_ticks or self._entry_stop_ticks or STOP_TICKS
         pos.entry_price = fill_ticks
-        stop = fill_ticks - pos.direction * STOP_TICKS
-        pos.legs[0].target = fill_ticks + pos.direction * tp1_ticks
+        pos.best_price = fill_ticks
+        stop = fill_ticks - pos.direction * stop_dist
+        pos.last_broker_stop = stop
+        pos.legs[0].entry_price = fill_ticks
         pos.legs[0].stop = stop
-        pos.legs[1].stop = stop
-        return [
+        if pos.legs[0].target > 0:
+            tp1_ticks = self._entry_tp1_ticks or self._effective_tp1_ticks() or TP1_TICKS
+            pos.legs[0].target = fill_ticks + pos.direction * tp1_ticks
+
+        legs_out = [
             {
                 "target": pos.legs[0].target,
                 "stop": stop,
                 "kind": pos.legs[0].kind,
                 "qty": max(1, int(pos.legs[0].qty)),
-            },
-            {
+            }
+        ]
+        if len(pos.legs) > 1 and pos.legs[1].open and pos.legs[1].qty > 0:
+            pos.legs[1].stop = stop
+            if pos.legs[1].entry_price is None:
+                pos.legs[1].entry_price = fill_ticks
+            legs_out.append({
                 "target": pos.legs[1].target,
                 "stop": stop,
                 "kind": pos.legs[1].kind,
                 "qty": max(1, int(pos.legs[1].qty)),
-            },
-        ]
+            })
+        return legs_out
 
     def abort_unfilled_entry(self, ts: Optional[datetime] = None):
         """Roll back local position state if the broker rejected an entry."""
         if not self.position:
             return
+        lots_used = self.position.total_lots_entered or LOTS
         self.total_commission_cents = max(
-            0, self.total_commission_cents - LOTS * COMMISSION_CENTS
+            0, self.total_commission_cents - lots_used * COMMISSION_CENTS
         )
         self.position = None
         self.state = State.FLAT
         if self.diag:
             self.diag.info("entry_aborted", ts=ts)
             self.diag.state_change(self.state.value, ts=ts)
+
+    def abort_pyramid_add(self, ts: Optional[datetime] = None) -> None:
+        """Roll back local pyramid unit if broker rejected the add order."""
+        pos = self.position
+        if not pos or len(pos.legs) < 2 or pos.legs[1].kind != "pyramid":
+            return
+        add_qty = max(0, int(pos.legs[1].qty))
+        pos.legs[1].open = False
+        pos.legs[1].qty = 0
+        pos.legs[1].entry_price = None
+        pos.total_lots_entered = max(pos.base_qty, pos.total_lots_entered - add_qty)
+        self.total_commission_cents = max(
+            0, self.total_commission_cents - add_qty * COMMISSION_CENTS
+        )
+        if self.diag:
+            self.diag.info("pyramid_aborted", ts=ts, qty=add_qty)
+
+    def _on_tick_combine_vwap(
+        self,
+        price: int,
+        ts: datetime,
+        prev_vwap_ticks: float,
+        prev_vwap_std: float,
+    ) -> list[dict]:
+        """Combine VWAP mode (V5): RTH VWAP ± 1.5σ breakout, 1.0× ATR stop, 1.5× ATR TP, $1,450 day cap."""
+        actions: list[dict] = []
+        cfg = get_strategy_mode("combine_vwap")
+        sigma_mult = float(cfg["sigma_mult"])
+        cap_dollars = float(cfg["daily_profit_cap_dollars"])
+        cap_cents = int(round(cap_dollars * 100.0))
+
+        if self.daily_realized_cents >= cap_cents:
+            self._daily_profit_cap_hit = True
+
+        # Check daily profit cap on open position (protect 50% consistency rule)
+        if self.position and self.position.direction != 0:
+            cur_daily_cents = self.daily_realized_cents + self._unrealized_cents()
+            if cur_daily_cents >= cap_cents:
+                self._daily_profit_cap_hit = True
+                actions.extend(self._close_all("daily_profit_cap", price, ts))
+                self.prev_price = price
+                self._mark_equity(self._unrealized_cents())
+                return actions
+
+            exit_actions = self._check_exits(price, ts)
+            if exit_actions:
+                actions.extend(exit_actions)
+                if self.daily_realized_cents >= cap_cents:
+                    self._daily_profit_cap_hit = True
+                if self.state == State.FLAT:
+                    self._update_vwap_inside_flag(price, sigma_mult)
+                    self.prev_price = price
+                    self._mark_equity(self._unrealized_cents())
+                    return actions
+
+        # Check breakout entry across prior-tick VWAP ± 1.5σ
+        if (
+            not self.position
+            and self.prev_price is not None
+            and prev_vwap_ticks > 0.0
+            and prev_vwap_std > 0.0
+            and self._was_inside_vwap
+        ):
+            upper = int(round(prev_vwap_ticks + sigma_mult * prev_vwap_std))
+            lower = int(round(prev_vwap_ticks - sigma_mult * prev_vwap_std))
+            band_dist = int(round(sigma_mult * prev_vwap_std))
+            sig_dir = 0
+            sig_trig = 0
+            if self.prev_price < upper and price > upper:
+                sig_dir = 1
+                sig_trig = upper
+            elif self.prev_price > lower and price < lower:
+                sig_dir = -1
+                sig_trig = lower
+
+            if sig_dir != 0:
+                atr5 = self._lookback_atr_ticks()
+                min_atr5 = min_atr5_ticks_for_mode("combine_vwap", INSTRUMENT)
+                cooldown_ok = self._cooldown_until is None or ts >= self._cooldown_until
+                max_trades = int(cfg["max_daily_trades"])
+                block = None
+                if not self.entries_enabled:
+                    block = "entries_disabled"
+                elif self.entries_paused:
+                    block = "entries_paused"
+                elif not self.entry_window_open:
+                    block = "outside_entry_window"
+                elif self._daily_profit_cap_hit:
+                    block = "daily_profit_cap"
+                elif len(self.daily_trades) >= max_trades:
+                    block = "max_daily_trades"
+                elif not cooldown_ok:
+                    block = "cooldown"
+                elif atr5 is None or atr5 <= 0:
+                    block = "atr_not_warm"
+                elif atr5 < min_atr5:
+                    block = "atr_below_min"
+                elif band_dist < max(8, int(round(atr5 * float(cfg["min_band_atr_mult"])))):
+                    block = "vwap_band_too_narrow"
+
+                if block:
+                    if self.diag:
+                        self.diag.near_miss(
+                            block,
+                            ts=ts,
+                            side="long" if sig_dir == 1 else "short",
+                            price=self._px(price),
+                            trigger=self._px(sig_trig),
+                            vwap=round(prev_vwap_ticks / 4.0, 2),
+                        )
+                else:
+                    actions.append(
+                        self._enter_combine_vwap(sig_dir, price, ts, sig_trig, atr5)
+                    )
+
+        self._update_vwap_inside_flag(price, sigma_mult)
+        self.prev_price = price
+        self._mark_equity(self._unrealized_cents())
+        return actions
+
+    def _update_vwap_inside_flag(self, price: int, sigma_mult: float) -> None:
+        hi, lo = self.vwap.band_ticks(sigma_mult)
+        if hi > 0 and lo > 0:
+            if lo < price < hi:
+                self._was_inside_vwap = True
+            elif price >= hi or price <= lo:
+                self._was_inside_vwap = False
+
+    def _enter_combine_vwap(
+        self,
+        direction: int,
+        price: int,
+        ts: datetime,
+        trigger_price: int,
+        atr5_ticks: int,
+    ) -> dict:
+        cfg = get_strategy_mode("combine_vwap")
+        dyn = dynamic_lots_for_atr_risk(
+            INSTRUMENT,
+            TARGET_RISK_DOLLARS,
+            atr5_ticks,
+            stop_atr_mult=float(cfg["stop_atr_mult"]),
+        )
+        qty = int(dyn["lots"])
+        stop_ticks = int(dyn["stop_ticks"])
+        tp_ticks = max(12, int(round(atr5_ticks * float(cfg["target_atr_mult"]))))
+        stop = price - direction * stop_ticks
+        target = price + direction * tp_ticks
+
+        self.position = Position(
+            direction=direction,
+            entry_price=price,
+            entry_time=ts,
+            total_lots_entered=qty,
+            stop_ticks=stop_ticks,
+            best_price=price,
+            base_qty=qty,
+            last_broker_stop=stop,
+        )
+        self.state = State.IN_POSITION
+        self._entry_tp1_ticks = tp_ticks
+        self._entry_stop_ticks = stop_ticks
+        self._cooldown_until = ts + timedelta(minutes=15)
+        self._was_inside_vwap = False
+
+        self.position.legs[0].open = True
+        self.position.legs[0].target = target
+        self.position.legs[0].stop = stop
+        self.position.legs[0].kind = "tp1"
+        self.position.legs[0].qty = qty
+        self.position.legs[0].entry_price = price
+
+        self.position.legs[1].open = False
+        self.position.legs[1].qty = 0
+        self.position.legs[1].kind = "opp"
+
+        self.total_commission_cents += qty * COMMISSION_CENTS
+
+        if self.diag:
+            self.diag.info(
+                "entry",
+                ts=ts,
+                strategy_mode="combine_vwap",
+                direction="long" if direction == 1 else "short",
+                price=self._px(price),
+                trigger=self._px(trigger_price),
+                stop=self._px(stop),
+                tp1=self._px(target),
+                qty=qty,
+                atr5_pts=atr5_ticks / 4.0,
+                target_risk=TARGET_RISK_DOLLARS,
+            )
+            self.diag.state_change(self.state.value, ts=ts, price=self._px(price))
+
+        return {
+            "action": "enter",
+            "strategy_mode": "combine_vwap",
+            "direction": "long" if direction == 1 else "short",
+            "price": price,
+            "quantity": qty,
+            "size_scale": SIZE_SCALE,
+            "legs": [
+                {
+                    "target": target,
+                    "stop": stop,
+                    "kind": "tp1",
+                    "qty": qty,
+                }
+            ],
+            "timestamp": ts.isoformat(),
+        }
+
+    def _on_tick_xfa_breakout(
+        self,
+        price: int,
+        ts: datetime,
+        prev_vwap_ticks: float,
+        prev_vwap_slope: int,
+        prev_tpo_poc: int,
+        prev_tpo_vah: int,
+        prev_tpo_val: int,
+    ) -> list[dict]:
+        """XFA Breakout mode (P2b): 30m TPO VA breakout + VWAP slope + VWAP trail + 0.5x pyramid @ +1.5R."""
+        actions: list[dict] = []
+        entered = False
+
+        # 1. Manage open trade: stops first, then BE/VWAP trail & +1.5R house-money pyramid
+        if self.position and self.position.direction != 0:
+            exit_actions = self._check_exits(price, ts)
+            if exit_actions:
+                actions.extend(exit_actions)
+                if self.state == State.FLAT:
+                    self.prev_price = price
+                    self._mark_equity(self._unrealized_cents())
+                    return actions
+            if self.position and self.position.direction != 0:
+                actions.extend(
+                    self._manage_xfa_position(price, ts, prev_vwap_ticks)
+                )
+
+        # 2. Check TPO breakout entry when armed and flat
+        if (
+            not self.position
+            and self.state in (State.ARMED_LONG, State.ARMED_SHORT)
+            and self.prev_price is not None
+            and prev_tpo_poc > 0
+            and prev_tpo_vah > 0
+            and prev_tpo_val > 0
+        ):
+            sig_dir = 0
+            sig_trig = 0
+            if self.state == State.ARMED_LONG and self.prev_price < prev_tpo_vah and price > prev_tpo_vah:
+                sig_dir = 1
+                sig_trig = prev_tpo_vah
+            elif self.state == State.ARMED_SHORT and self.prev_price > prev_tpo_val and price < prev_tpo_val:
+                sig_dir = -1
+                sig_trig = prev_tpo_val
+
+            if sig_dir != 0:
+                cfg = get_strategy_mode("xfa_breakout")
+                atr5 = self._lookback_atr_ticks()
+                min_atr5 = min_atr5_ticks_for_mode("xfa_breakout", INSTRUMENT)
+                cooldown_ok = self._cooldown_until is None or ts >= self._cooldown_until
+                max_trades = int(cfg["max_daily_trades"])
+                vwap_ok = prev_vwap_ticks > 0.0 and (
+                    (sig_dir == 1 and float(price) > prev_vwap_ticks and prev_vwap_slope > 0)
+                    or (sig_dir == -1 and float(price) < prev_vwap_ticks and prev_vwap_slope < 0)
+                )
+
+                block = None
+                if not self.entries_enabled:
+                    block = "entries_disabled"
+                elif self.entries_paused:
+                    block = "entries_paused"
+                elif not self.entry_window_open:
+                    block = "outside_entry_window"
+                elif len(self.daily_trades) >= max_trades:
+                    block = "max_daily_trades"
+                elif not cooldown_ok:
+                    block = "cooldown"
+                elif atr5 is None or atr5 <= 0:
+                    block = "atr_not_warm"
+                elif atr5 < min_atr5:
+                    block = "atr_below_min"
+                elif abs(prev_tpo_poc - sig_trig) < max(8, int(round(atr5 * float(cfg["min_poc_atr_mult"])))):
+                    block = "tpo_poc_distance"
+                elif not vwap_ok:
+                    block = "vwap_slope_misaligned"
+
+                if block:
+                    if self.diag:
+                        self.diag.near_miss(
+                            block,
+                            ts=ts,
+                            side="long" if sig_dir == 1 else "short",
+                            price=self._px(price),
+                            trigger=self._px(sig_trig),
+                            tpo_poc=self._px(prev_tpo_poc),
+                            vwap=round(prev_vwap_ticks / 4.0, 2) if prev_vwap_ticks > 0 else None,
+                            vwap_slope=prev_vwap_slope,
+                        )
+                else:
+                    actions.append(
+                        self._enter_xfa_breakout(sig_dir, price, ts, sig_trig, atr5)
+                    )
+                    entered = True
+
+        # 3. Update TPO POC crossing state & stale outside-VA disarm
+        if not entered and prev_tpo_poc > 0:
+            prev_state = self.state
+            if self.state != State.IN_POSITION:
+                if self.origin == -1 and price > prev_tpo_poc:
+                    self.state = State.ARMED_LONG   # Breakout UP through TPO VAH
+                elif self.origin == 1 and price < prev_tpo_poc:
+                    self.state = State.ARMED_SHORT  # Breakout DOWN through TPO VAL
+            if price > prev_tpo_poc:
+                self.origin = 1
+            elif price < prev_tpo_poc:
+                self.origin = -1
+            if self.tpo.poc > 0 and self.tpo.poc != prev_tpo_poc:
+                if price > self.tpo.poc:
+                    self.origin = 1
+                elif price < self.tpo.poc:
+                    self.origin = -1
+            if self.diag and self.state != prev_state:
+                self.diag.state_change(
+                    self.state.value,
+                    ts=ts,
+                    price=self._px(price),
+                    tpo_poc=self._px(self.tpo.poc),
+                    tpo_vah=self._px(self.tpo.vah),
+                    tpo_val=self._px(self.tpo.val),
+                    origin=self.origin,
+                )
+        elif self.prev_price is None and self.tpo.poc > 0:
+            self.origin = 1 if price > self.tpo.poc else (-1 if price < self.tpo.poc else 0)
+
+        # Stale outside TPO VA disarm (no reclaim-retest without fresh TPO POC cross)
+        if not self.position and self.tpo.vah > 0 and self.tpo.val > 0:
+            if self.state == State.ARMED_LONG and price >= self.tpo.vah:
+                self.state = State.FLAT
+                if self.diag:
+                    self.diag.state_change(
+                        State.FLAT.value, ts=ts, price=self._px(price), reason="stale_outside_tpo_vah"
+                    )
+            elif self.state == State.ARMED_SHORT and price <= self.tpo.val:
+                self.state = State.FLAT
+                if self.diag:
+                    self.diag.state_change(
+                        State.FLAT.value, ts=ts, price=self._px(price), reason="stale_outside_tpo_val"
+                    )
+
+        self.prev_price = price
+        self._mark_equity(self._unrealized_cents())
+        return actions
+
+    def _enter_xfa_breakout(
+        self,
+        direction: int,
+        price: int,
+        ts: datetime,
+        trigger_price: int,
+        atr5_ticks: int,
+    ) -> dict:
+        cfg = get_strategy_mode("xfa_breakout")
+        dyn = dynamic_lots_for_atr_risk(
+            INSTRUMENT,
+            TARGET_RISK_DOLLARS,
+            atr5_ticks,
+            stop_atr_mult=float(cfg["stop_atr_mult"]),
+        )
+        qty = int(dyn["lots"])
+        stop_ticks = int(dyn["stop_ticks"])
+        stop = price - direction * stop_ticks
+
+        self.position = Position(
+            direction=direction,
+            entry_price=price,
+            entry_time=ts,
+            total_lots_entered=qty,
+            stop_ticks=stop_ticks,
+            best_price=price,
+            base_qty=qty,
+            last_broker_stop=stop,
+        )
+        self.state = State.IN_POSITION
+        self._entry_tp1_ticks = None
+        self._entry_stop_ticks = stop_ticks
+        self._cooldown_until = ts + timedelta(minutes=15)
+
+        # Stop-only trend leg (target=0 -> rides BE + VWAP trail to 16:00 ET)
+        self.position.legs[0].open = True
+        self.position.legs[0].target = 0
+        self.position.legs[0].stop = stop
+        self.position.legs[0].kind = "trail"
+        self.position.legs[0].qty = qty
+        self.position.legs[0].entry_price = price
+
+        self.position.legs[1].open = False
+        self.position.legs[1].qty = 0
+        self.position.legs[1].kind = "pyramid"
+
+        self.total_commission_cents += qty * COMMISSION_CENTS
+
+        if self.diag:
+            self.diag.info(
+                "entry",
+                ts=ts,
+                strategy_mode="xfa_breakout",
+                direction="long" if direction == 1 else "short",
+                price=self._px(price),
+                trigger=self._px(trigger_price),
+                stop=self._px(stop),
+                qty=qty,
+                atr5_pts=atr5_ticks / 4.0,
+                tpo_poc=self._px(self.tpo.poc),
+                tpo_vah=self._px(self.tpo.vah),
+                tpo_val=self._px(self.tpo.val),
+                vwap=round(self.vwap.vwap_ticks / 4.0, 2) if self.vwap.vwap_ticks > 0 else None,
+            )
+            self.diag.state_change(self.state.value, ts=ts, price=self._px(price))
+
+        return {
+            "action": "enter",
+            "strategy_mode": "xfa_breakout",
+            "direction": "long" if direction == 1 else "short",
+            "price": price,
+            "quantity": qty,
+            "size_scale": SIZE_SCALE,
+            "legs": [
+                {
+                    "target": 0,
+                    "stop": stop,
+                    "kind": "trail",
+                    "qty": qty,
+                }
+            ],
+            "timestamp": ts.isoformat(),
+        }
+
+    def _manage_xfa_position(
+        self, price: int, ts: datetime, prev_vwap_ticks: float
+    ) -> list[dict]:
+        """Manage BE@+1R, developing VWAP trail, and +1.5R 0.5x house-money pyramid."""
+        actions: list[dict] = []
+        pos = self.position
+        if not pos or pos.direction == 0 or pos.stop_ticks <= 0:
+            return actions
+
+        cfg = get_strategy_mode("xfa_breakout")
+        d = pos.direction
+        if (d == 1 and price > pos.best_price) or (d == -1 and price < pos.best_price):
+            pos.best_price = price
+
+        fav = (pos.best_price - pos.entry_price) * d
+        cur_fav = (price - pos.entry_price) * d
+        cur_stop = pos.legs[0].stop
+        desired_stop = cur_stop
+        stop_reason = None
+
+        # 1. BE + VWAP trail at +1.0R
+        if not pos.be_armed and fav >= pos.stop_ticks:
+            pos.be_armed = True
+            pos.vwap_trail_armed = True
+            if (d == 1 and pos.entry_price > desired_stop) or (d == -1 and pos.entry_price < desired_stop):
+                desired_stop = pos.entry_price
+                stop_reason = "move_be"
+
+        if pos.vwap_trail_armed and prev_vwap_ticks > 0.0:
+            vw_stop = int(round(prev_vwap_ticks))
+            # Never push stop across current market price
+            if (d == 1 and vw_stop < price and vw_stop > desired_stop) or (
+                d == -1 and vw_stop > price and vw_stop < desired_stop
+            ):
+                desired_stop = vw_stop
+                stop_reason = stop_reason or "vwap_trail"
+
+        # 2. House-money pyramid add at +1.5R before 14:00 ET (0.5x base, unified stop -> +0.5R)
+        ah, am = cfg["add_cutoff"]
+        add_cutoff = clock(ah, am)
+        pyr_trig = int(round(pos.stop_ticks * float(cfg["pyramid_trigger_atr_mult"])))
+        pyr_floor_off = int(round(pos.stop_ticks * float(cfg["pyramid_stop_floor_atr_mult"])))
+        pyr_fired = False
+
+        if (
+            not pos.pyramid_done
+            and ts.astimezone(EASTERN).time() < add_cutoff
+            and cur_fav >= pyr_trig
+            and self.entries_enabled
+            and not self.entries_paused
+        ):
+            add_qty = max(1, int(round(pos.base_qty * float(cfg["pyramid_size_frac"]))))
+            floor_stop = pos.entry_price + d * pyr_floor_off
+            if (d == 1 and floor_stop > desired_stop) or (d == -1 and floor_stop < desired_stop):
+                desired_stop = floor_stop
+
+            # Ensure unified stop stays strictly protective below/above add fill price
+            if (d == 1 and desired_stop < price) or (d == -1 and desired_stop > price):
+                pos.legs[0].stop = desired_stop
+                pos.legs[1].open = True
+                pos.legs[1].kind = "pyramid"
+                pos.legs[1].qty = add_qty
+                pos.legs[1].entry_price = price
+                pos.legs[1].target = 0
+                pos.legs[1].stop = desired_stop
+                pos.pyramid_done = True
+                pos.be_armed = True
+                pos.vwap_trail_armed = True
+                pos.total_lots_entered += add_qty
+                pos.last_broker_stop = desired_stop
+                self.total_commission_cents += add_qty * COMMISSION_CENTS
+                pyr_fired = True
+
+                total_qty = self.open_leg_count()
+                if self.diag:
+                    self.diag.info(
+                        "pyramid_add",
+                        ts=ts,
+                        direction="long" if d == 1 else "short",
+                        add_price=self._px(price),
+                        add_qty=add_qty,
+                        total_qty=total_qty,
+                        new_stop=self._px(desired_stop),
+                    )
+                actions.append({
+                    "action": "pyramid_add",
+                    "direction": "long" if d == 1 else "short",
+                    "price": price,
+                    "quantity": add_qty,
+                    "total_qty": total_qty,
+                    "new_stop": desired_stop,
+                    "timestamp": ts.isoformat(),
+                })
+
+        # 3. Apply stop ratchet (if not already emitted with pyramid_add)
+        if not pyr_fired and desired_stop != cur_stop:
+            for leg in pos.legs:
+                if leg.open:
+                    leg.stop = desired_stop
+            last_sent = pos.last_broker_stop if pos.last_broker_stop is not None else cur_stop
+            improvement = (desired_stop - last_sent) * d
+            # Always send BE immediately; throttle routine VWAP ratchets to >= 4 ticks (1 pt)
+            if stop_reason == "move_be" or improvement >= 4:
+                pos.last_broker_stop = desired_stop
+                if self.diag:
+                    self.diag.info(
+                        "update_stop",
+                        ts=ts,
+                        reason=stop_reason or "vwap_trail",
+                        stop=self._px(desired_stop),
+                        qty=self.open_leg_count(),
+                    )
+                actions.append({
+                    "action": "update_stop",
+                    "price": desired_stop,
+                    "quantity": self.open_leg_count(),
+                    "reason": stop_reason or "vwap_trail",
+                    "timestamp": ts.isoformat(),
+                })
+
+        return actions
 
     def _check_exits(self, price: int, ts: datetime) -> list[dict]:
         """Check if any legs should exit."""
@@ -1326,7 +2163,8 @@ class KTwoLot60Engine:
                 leg.open = False
                 leg.filled_price = fill
                 leg.filled_time = ts
-                ch = (fill - pos.entry_price) * pos.direction
+                leg_entry = leg.entry_price if leg.entry_price is not None else pos.entry_price
+                ch = (fill - leg_entry) * pos.direction
                 pos.gross_pnl_cents += ch * TICK_CENTS * qty
                 actions.append({
                     "action": "exit",
@@ -1346,25 +2184,27 @@ class KTwoLot60Engine:
                         kind=leg.kind,
                         qty=qty,
                         fill=self._px(fill),
-                        entry=self._px(pos.entry_price),
+                        entry=self._px(leg_entry),
                     )
                 continue
 
-            # Check target
+            # Check target (skip when target <= 0, e.g. XFA trailing-stop legs)
             target_hit = False
-            if pos.direction == 1 and price >= leg.target:
-                target_hit = True
-                fill = leg.target
-            elif pos.direction == -1 and price <= leg.target:
-                target_hit = True
-                fill = leg.target
+            if leg.target > 0:
+                if pos.direction == 1 and price >= leg.target:
+                    target_hit = True
+                    fill = leg.target
+                elif pos.direction == -1 and price <= leg.target:
+                    target_hit = True
+                    fill = leg.target
 
             if target_hit:
                 qty = max(1, int(leg.qty))
                 leg.open = False
                 leg.filled_price = fill
                 leg.filled_time = ts
-                ch = (fill - pos.entry_price) * pos.direction
+                leg_entry = leg.entry_price if leg.entry_price is not None else pos.entry_price
+                ch = (fill - leg_entry) * pos.direction
                 pos.gross_pnl_cents += ch * TICK_CENTS * qty
                 actions.append({
                     "action": "exit",
@@ -1384,10 +2224,14 @@ class KTwoLot60Engine:
                         kind=leg.kind,
                         qty=qty,
                         fill=self._px(fill),
-                        entry=self._px(pos.entry_price),
+                        entry=self._px(leg_entry),
                     )
                 # Champion: after TP1, move surviving stops to breakeven
-                if leg.kind == "tp1" and self.apply_breakeven_stops():
+                if (
+                    self.strategy_mode == "value_area"
+                    and leg.kind == "tp1"
+                    and self.apply_breakeven_stops()
+                ):
                     actions.append({
                         "action": "move_be",
                         "price": pos.entry_price,
@@ -1431,7 +2275,8 @@ class KTwoLot60Engine:
                 leg.open = False
                 leg.filled_price = fill
                 leg.filled_time = ts
-                ch = (fill - pos.entry_price) * pos.direction
+                leg_entry = leg.entry_price if leg.entry_price is not None else pos.entry_price
+                ch = (fill - leg_entry) * pos.direction
                 pos.gross_pnl_cents += ch * TICK_CENTS * qty
                 actions.append({
                     "action": "exit",
@@ -1483,7 +2328,8 @@ class KTwoLot60Engine:
                 continue
             leg_qty = max(1, int(leg.qty))
             take = min(leg_qty, remaining)
-            ch = (fill - pos.entry_price) * pos.direction
+            leg_entry = leg.entry_price if leg.entry_price is not None else pos.entry_price
+            ch = (fill - leg_entry) * pos.direction
             pos.gross_pnl_cents += ch * TICK_CENTS * take
             if take >= leg_qty:
                 leg.open = False
@@ -1540,7 +2386,8 @@ class KTwoLot60Engine:
         if not pos:
             return []
 
-        commission = LOTS * COMMISSION_CENTS
+        lots_entered = pos.total_lots_entered or LOTS
+        commission = lots_entered * COMMISSION_CENTS
         net = pos.gross_pnl_cents - commission
 
         summary = TradeSummary(
@@ -1579,66 +2426,144 @@ class KTwoLot60Engine:
         self._mark_equity(unrealized)
         daily_pnl = self.daily_realized_cents + unrealized
 
-        trigger = None
-        trigger_side = None
-        poc_dist_ok = None
-        if self.state == State.ARMED_SHORT and self.profile.vah:
-            trigger = self.profile.vah / 4.0
-            trigger_side = "short"
-            poc_dist_ok = abs(self.profile.poc - self.profile.vah) >= (
-                MIN_POC_DIST
-            )
-        elif self.state == State.ARMED_LONG and self.profile.val:
-            trigger = self.profile.val / 4.0
-            trigger_side = "long"
-            poc_dist_ok = abs(self.profile.poc - self.profile.val) >= (
-                MIN_POC_DIST
-            )
-
-        armed = self.state in (State.ARMED_SHORT, State.ARMED_LONG)
-        tp1_ticks = self._effective_tp1_ticks()
+        mode_cfg = get_strategy_mode(self.strategy_mode)
         atr_ticks = self._lookback_atr_ticks()
         hist_atr_ticks = self._history_atr_ticks()
         session_atr_ticks = self._session_atr_ticks()
-        atr_warm = tp1_ticks is not None
-        armed_dir = (
-            -1 if self.state == State.ARMED_SHORT
-            else 1 if self.state == State.ARMED_LONG
-            else 0
-        )
-        cvd_snap = self.cvd.snapshot(
-            armed_dir, slope_secs=CVD_SLOPE_SECS, div_secs=CVD_DIV_SECS
-        )
+        min_atr5 = min_atr5_ticks_for_mode(self.strategy_mode, INSTRUMENT)
+        vwap_snap = self.vwap.snapshot(float(mode_cfg.get("sigma_mult", 1.5)))
+        tpo_snap = self.tpo.snapshot()
+
+        trigger = None
+        trigger_side = None
+        poc_dist_ok = None
+        armed = False
+        atr_warm = False
         cvd_ok = True
         cvd_reason = "cvd_filters_off"
-        if CVD_SLOPE_FILTER or CVD_DIV_FILTER:
-            if armed_dir != 0:
-                cvd_ok, cvd_reason, cvd_snap = self.cvd.allows_entry(
-                    armed_dir,
-                    require_slope=CVD_SLOPE_FILTER,
-                    require_div=CVD_DIV_FILTER,
-                    slope_secs=CVD_SLOPE_SECS,
-                    div_secs=CVD_DIV_SECS,
-                )
-            else:
-                cvd_ok = cvd_snap.ready
-                cvd_reason = "cvd_ok" if cvd_ok else "cvd_not_ready"
-        can_enter = bool(
-            self.entries_enabled
-            and not self.entries_paused
-            and self.entry_window_open
-            and armed
-            and not self.position
-            and poc_dist_ok
-            and atr_warm
-            and cvd_ok
+        cvd_snap = self.cvd.snapshot(
+            0, slope_secs=CVD_SLOPE_SECS, div_secs=CVD_DIV_SECS
         )
+
+        if self.strategy_mode == "combine_vwap":
+            sigma_mult = float(mode_cfg["sigma_mult"])
+            hi_b, lo_b = self.vwap.band_ticks(sigma_mult)
+            band_dist = self.vwap.band_dist_ticks(sigma_mult)
+            atr_warm = atr_ticks is not None and atr_ticks >= min_atr5
+            armed = bool(self._was_inside_vwap and hi_b > 0 and lo_b > 0 and not self.position)
+            if armed:
+                trigger_side = "both"
+                trigger = hi_b / 4.0
+            if atr_ticks and band_dist > 0:
+                poc_dist_ok = band_dist >= max(
+                    8, int(round(atr_ticks * float(mode_cfg["min_band_atr_mult"])))
+                )
+            tp1_ticks = (
+                max(12, int(round(atr_ticks * float(mode_cfg["target_atr_mult"]))))
+                if atr_ticks
+                else None
+            )
+            max_trades = int(mode_cfg["max_daily_trades"])
+            can_enter = bool(
+                self.entries_enabled
+                and not self.entries_paused
+                and self.entry_window_open
+                and not self._daily_profit_cap_hit
+                and len(self.daily_trades) < max_trades
+                and armed
+                and not self.position
+                and poc_dist_ok is True
+                and atr_warm
+            )
+        elif self.strategy_mode == "xfa_breakout":
+            atr_warm = atr_ticks is not None and atr_ticks >= min_atr5
+            armed = self.state in (State.ARMED_SHORT, State.ARMED_LONG)
+            if self.state == State.ARMED_LONG and self.tpo.vah > 0:
+                trigger = self.tpo.vah / 4.0
+                trigger_side = "long"
+                if atr_ticks:
+                    poc_dist_ok = abs(self.tpo.poc - self.tpo.vah) >= max(
+                        8, int(round(atr_ticks * float(mode_cfg["min_poc_atr_mult"])))
+                    )
+            elif self.state == State.ARMED_SHORT and self.tpo.val > 0:
+                trigger = self.tpo.val / 4.0
+                trigger_side = "short"
+                if atr_ticks:
+                    poc_dist_ok = abs(self.tpo.poc - self.tpo.val) >= max(
+                        8, int(round(atr_ticks * float(mode_cfg["min_poc_atr_mult"])))
+                    )
+            tp1_ticks = None
+            max_trades = int(mode_cfg["max_daily_trades"])
+            vwap_aligned = (
+                (trigger_side == "long" and self.vwap.slope > 0)
+                or (trigger_side == "short" and self.vwap.slope < 0)
+            )
+            can_enter = bool(
+                self.entries_enabled
+                and not self.entries_paused
+                and self.entry_window_open
+                and len(self.daily_trades) < max_trades
+                and armed
+                and not self.position
+                and poc_dist_ok is True
+                and atr_warm
+                and vwap_aligned
+            )
+        else:
+            if self.state == State.ARMED_SHORT and self.profile.vah:
+                trigger = self.profile.vah / 4.0
+                trigger_side = "short"
+                poc_dist_ok = abs(self.profile.poc - self.profile.vah) >= (
+                    MIN_POC_DIST
+                )
+            elif self.state == State.ARMED_LONG and self.profile.val:
+                trigger = self.profile.val / 4.0
+                trigger_side = "long"
+                poc_dist_ok = abs(self.profile.poc - self.profile.val) >= (
+                    MIN_POC_DIST
+                )
+
+            armed = self.state in (State.ARMED_SHORT, State.ARMED_LONG)
+            tp1_ticks = self._effective_tp1_ticks()
+            atr_warm = tp1_ticks is not None
+            armed_dir = (
+                -1 if self.state == State.ARMED_SHORT
+                else 1 if self.state == State.ARMED_LONG
+                else 0
+            )
+            cvd_snap = self.cvd.snapshot(
+                armed_dir, slope_secs=CVD_SLOPE_SECS, div_secs=CVD_DIV_SECS
+            )
+            if CVD_SLOPE_FILTER or CVD_DIV_FILTER:
+                if armed_dir != 0:
+                    cvd_ok, cvd_reason, cvd_snap = self.cvd.allows_entry(
+                        armed_dir,
+                        require_slope=CVD_SLOPE_FILTER,
+                        require_div=CVD_DIV_FILTER,
+                        slope_secs=CVD_SLOPE_SECS,
+                        div_secs=CVD_DIV_SECS,
+                    )
+                else:
+                    cvd_ok = cvd_snap.ready
+                    cvd_reason = "cvd_ok" if cvd_ok else "cvd_not_ready"
+            can_enter = bool(
+                self.entries_enabled
+                and not self.entries_paused
+                and self.entry_window_open
+                and armed
+                and not self.position
+                and poc_dist_ok
+                and atr_warm
+                and cvd_ok
+            )
 
         last_ticks = (
             self.mark_price if self.mark_price is not None else self.prev_price
         )
 
         return {
+            "strategy_mode": self.strategy_mode,
+            "strategy_mode_label": mode_cfg["label"],
             "state": self.state.value,
             "in_position": (
                 self.position is not None and self.position.direction != 0
@@ -1670,9 +2595,14 @@ class KTwoLot60Engine:
             "poc_distance_ok": poc_dist_ok,
             "can_enter": can_enter,
             "daily_trades": len(self.daily_trades),
+            "max_daily_trades": int(mode_cfg["max_daily_trades"]),
+            "daily_profit_cap_dollars": mode_cfg["daily_profit_cap_dollars"],
+            "daily_profit_cap_hit": self._daily_profit_cap_hit,
             "total_commission": self.total_commission_cents / 100.0,
             "instrument": INSTRUMENT,
-            "champion": instrument_status(),
+            "champion": instrument_status(atr_ticks=atr_ticks),
+            "vwap": vwap_snap,
+            "tpo": tpo_snap,
             "cvd": {
                 "slope_filter": CVD_SLOPE_FILTER,
                 "div_filter": CVD_DIV_FILTER,
@@ -1708,6 +2638,7 @@ class KTwoLot60Engine:
                 "source": self._atr_source(),
                 "history_days": len(self._atr_history),
                 "warm": atr_warm,
+                "min_atr5_pts": min_atr5 / 4.0,
             },
             "profile": {
                 "poc": self.profile.poc / 4.0,
@@ -1721,26 +2652,44 @@ class KTwoLot60Engine:
         }
 
     def _trade_levels(self) -> Optional[dict]:
-        """Active entry / TP / stop levels for the open position."""
+        """Active entry / TP / stop / pyramid levels for the open position."""
         pos = self.position
         if not pos or pos.direction == 0:
             return None
-        tp1 = pos.legs[0] if len(pos.legs) > 0 else None
-        opp = pos.legs[1] if len(pos.legs) > 1 else None
+        leg0 = pos.legs[0] if len(pos.legs) > 0 else None
+        leg1 = pos.legs[1] if len(pos.legs) > 1 else None
         stop = None
-        if tp1 and tp1.open:
-            stop = tp1.stop / 4.0
-        elif opp and opp.open:
-            stop = opp.stop / 4.0
+        if leg0 and leg0.open:
+            stop = leg0.stop / 4.0
+        elif leg1 and leg1.open:
+            stop = leg1.stop / 4.0
+        tp1_open = bool(leg0 and leg0.open and leg0.target > 0)
+        runner_open = bool(leg1 and leg1.open and leg1.kind == "opp" and leg1.target > 0)
+        pyramid_open = bool(leg1 and leg1.open and leg1.kind == "pyramid")
+        pyramid_trigger = None
+        if self.strategy_mode == "xfa_breakout" and not pos.pyramid_done and pos.stop_ticks > 0:
+            cfg = get_strategy_mode("xfa_breakout")
+            off = int(round(pos.stop_ticks * float(cfg["pyramid_trigger_atr_mult"])))
+            pyramid_trigger = (pos.entry_price + pos.direction * off) / 4.0
         return {
             "direction": "long" if pos.direction == 1 else "short",
             "entry": pos.entry_price / 4.0,
-            "tp1": tp1.target / 4.0 if tp1 and tp1.open else None,
-            "tp1_open": bool(tp1 and tp1.open),
-            "tp1_lots": max(1, int(tp1.qty)) if tp1 and tp1.open else 0,
-            "runner": opp.target / 4.0 if opp and opp.open else None,
-            "runner_open": bool(opp and opp.open),
-            "runner_lots": max(1, int(opp.qty)) if opp and opp.open else 0,
+            "tp1": leg0.target / 4.0 if tp1_open else None,
+            "tp1_open": tp1_open,
+            "tp1_lots": max(1, int(leg0.qty)) if tp1_open else 0,
+            "runner": leg1.target / 4.0 if runner_open else None,
+            "runner_open": runner_open,
+            "runner_lots": max(1, int(leg1.qty)) if runner_open else 0,
+            "pyramid_open": pyramid_open,
+            "pyramid_done": bool(pos.pyramid_done),
+            "pyramid_entry": (
+                leg1.entry_price / 4.0
+                if pyramid_open and leg1 and leg1.entry_price is not None
+                else None
+            ),
+            "pyramid_lots": max(1, int(leg1.qty)) if pyramid_open else 0,
+            "pyramid_trigger": pyramid_trigger,
+            "vwap_trail_armed": bool(pos.vwap_trail_armed),
             "lots": self.open_leg_count(),
             "stop": stop,
             "stop_open": stop is not None,
@@ -2044,15 +2993,17 @@ class TopstepClient:
             raise RuntimeError("Exit brackets require at least a TP1 leg")
 
         exit_side = self.SIDE_ASK if direction == "long" else self.SIDE_BID
-        tp1_px = legs[0]["target"] / 4.0
+        raw_tp1 = int(legs[0].get("target") or 0)
+        tp1_px = raw_tp1 / 4.0 if raw_tp1 > 0 else None
         stop_px = legs[0]["stop"] / 4.0
         tp1_qty = max(1, int(legs[0].get("qty") or TP1_LOTS))
         runner_qty = 0
         opp_px = None
         if len(legs) >= 2:
             runner_qty = max(0, int(legs[1].get("qty") or 0))
-            if runner_qty > 0:
-                opp_px = legs[1]["target"] / 4.0
+            raw_opp = int(legs[1].get("target") or 0)
+            if runner_qty > 0 and raw_opp > 0:
+                opp_px = raw_opp / 4.0
         stop_qty = tp1_qty + runner_qty
 
         # Place protective stop first
@@ -2064,14 +3015,16 @@ class TopstepClient:
             stop_price=stop_px,
             custom_tag=f"stop-{uuid.uuid4().hex[:10]}",
         )
-        tp1 = await self.place_order(
-            contract_id=contract_id,
-            side=exit_side,
-            size=tp1_qty,
-            order_type=self.ORDER_TYPE_LIMIT,
-            limit_price=tp1_px,
-            custom_tag=f"tp1-{uuid.uuid4().hex[:10]}",
-        )
+        tp1 = None
+        if tp1_px is not None:
+            tp1 = await self.place_order(
+                contract_id=contract_id,
+                side=exit_side,
+                size=tp1_qty,
+                order_type=self.ORDER_TYPE_LIMIT,
+                limit_price=tp1_px,
+                custom_tag=f"tp1-{uuid.uuid4().hex[:10]}",
+            )
         opp = None
         if runner_qty > 0 and opp_px is not None:
             opp = await self.place_order(
@@ -2087,8 +3040,8 @@ class TopstepClient:
             "opp": opp,
             "stop": stop,
             "sizes": {
-                "tp1": tp1_qty,
-                "runner": runner_qty,
+                "tp1": tp1_qty if tp1_px is not None else 0,
+                "runner": runner_qty if opp_px is not None else 0,
                 "stop": stop_qty,
             },
             "prices": {"tp1": tp1_px, "runner": opp_px, "stop": stop_px},
@@ -2208,7 +3161,7 @@ class TopstepClient:
     ) -> Optional[dict]:
         """Map engine enter/exit actions onto Topstep endpoints."""
         kind = action.get("action")
-        if kind not in ("enter", "exit"):
+        if kind not in ("enter", "exit", "pyramid_add"):
             return None
 
         if not enable_orders:
@@ -2218,26 +3171,27 @@ class TopstepClient:
                 "action": kind,
             }
 
-        if kind == "enter":
+        if kind in ("enter", "pyramid_add"):
             side = (
                 self.SIDE_BID
                 if action.get("direction") == "long"
                 else self.SIDE_ASK
             )
-            size = int(action.get("quantity") or LOTS)
+            size = max(1, int(action.get("quantity") or LOTS))
+            prefix = "pyr" if kind == "pyramid_add" else "enter"
             result = await self.place_order(
                 contract_id=contract_id,
                 side=side,
                 size=size,
                 order_type=self.ORDER_TYPE_MARKET,
-                custom_tag=f"enter-{uuid.uuid4().hex[:12]}",
+                custom_tag=f"{prefix}-{uuid.uuid4().hex[:12]}",
             )
-            return {"action": "enter", "broker": result}
+            return {"action": kind, "broker": result}
 
         # Exit one strategy leg (scaled qty) via partial close when possible.
         size = max(1, int(action.get("quantity") or 1))
         reason = action.get("reason")
-        if reason in ("session_close", "manual_close"):
+        if reason in ("session_close", "manual_close", "daily_profit_cap"):
             result = await self.close_contract(contract_id)
             return {"action": "exit", "broker": result, "mode": "closeContract"}
 
@@ -2602,6 +3556,7 @@ class ConnectionManager:
         session_date: Optional[str] = None,
         speed: Union[str, float] = 50,
         test_mode: Optional[bool] = None,
+        strategy_mode: Optional[str] = None,
     ):
         """Start the strategy engine in test, replay, or live mode."""
         # Backward compatible with older clients that only sent test_mode
@@ -2613,15 +3568,18 @@ class ConnectionManager:
         if mode == "replay" and not session_date:
             raise ValueError("session_date is required for replay mode")
 
+        if strategy_mode:
+            apply_strategy_mode(strategy_mode)
+
         await self.stop_async()
 
         self.diag = LiveDiagLog() if mode == "live" else None
         log_path = None
         if self.diag:
             log_path = self.diag.open_day()
-            self.diag.info("mode", mode=mode)
+            self.diag.info("mode", mode=mode, strategy_mode=STRATEGY_MODE)
 
-        self.engine = KTwoLot60Engine(diag=self.diag)
+        self.engine = KTwoLot60Engine(diag=self.diag, strategy_mode=STRATEGY_MODE)
         self.running = True
         self.mode = mode
         self.test_mode = mode != "live"
@@ -2909,6 +3867,50 @@ class ConnectionManager:
             if self.diag:
                 self.diag.info("stop_resize_error", error=str(e))
 
+    async def update_live_stop_order(
+        self,
+        stop_ticks: int,
+        *,
+        size: Optional[int] = None,
+        reason: str = "trail",
+    ) -> Optional[dict]:
+        """Modify the working broker stop order (BE, VWAP trail, or pyramid resize)."""
+        stop_id = self.working_exits.get("stop")
+        if not stop_id or not self.topstep or not TOPSTEP_ENABLE_ORDERS:
+            return None
+        stop_price = round(int(stop_ticks) / 4.0, 2)
+        try:
+            result = await self.topstep.modify_order(
+                stop_id,
+                size=size,
+                stop_price=stop_price,
+            )
+            if self.diag:
+                self.diag.info(
+                    "stop_update",
+                    reason=reason,
+                    orderId=stop_id,
+                    size=size,
+                    stopPrice=stop_price,
+                    success=result.get("success"),
+                    errorCode=result.get("errorCode"),
+                )
+            await self.broadcast({
+                "type": "broker",
+                "data": {
+                    "action": "stop_update",
+                    "reason": reason,
+                    "broker": result,
+                    "size": size,
+                    "stopPrice": stop_price,
+                },
+            })
+            return result
+        except Exception as e:
+            if self.diag:
+                self.diag.info("stop_update_error", reason=reason, error=str(e))
+            return None
+
     def set_entries_paused(self, paused: bool) -> dict:
         """Block or allow new entries. Arming, exits, and the feed keep running."""
         if not self.engine:
@@ -2967,8 +3969,16 @@ class ConnectionManager:
         """Persist manual 5d ATR (pts) and apply to the live engine if running."""
         if self.engine:
             info = self.engine.set_manual_atr_pts(atr_pts)
+            _apply_size_scale(SIZE_SCALE)
             status = self._engine_status_with_broker()
-            return {"success": True, **info, "status": status}
+            return {
+                "success": True,
+                **info,
+                "champion": instrument_status(
+                    atr_ticks=self.engine._lookback_atr_ticks()
+                ),
+                "status": status,
+            }
 
         # No engine yet — write the same file the engine loads on start
         if atr_pts is None:
@@ -2989,12 +3999,14 @@ class ConnectionManager:
             raw = int(round(mean_ticks * ATR_MULT))
             raw = max(TP1_MIN_TICKS, min(TP1_MAX_TICKS, raw))
             tp1 = raw
+        _apply_size_scale(SIZE_SCALE)
         return {
             "success": True,
             "atr_pts": saved,
             "tp1_ticks": tp1,
             "tp1_pts": None if tp1 is None else tp1 / 4.0,
             "source": "manual" if saved is not None else "none",
+            "champion": instrument_status(),
             "status": None,
         }
 
@@ -3710,6 +4722,8 @@ class ConnectionManager:
             return
 
         enters = [a for a in actions if a.get("action") == "enter"]
+        pyramids = [a for a in actions if a.get("action") == "pyramid_add"]
+        stop_updates = [a for a in actions if a.get("action") == "update_stop"]
         exits = [a for a in actions if a.get("action") == "exit"]
         fully_flat = any(a.get("action") == "trade_summary" for a in actions)
 
@@ -3756,12 +4770,47 @@ class ConnectionManager:
                                 ),
                             })
 
+            for action in pyramids:
+                result = await self.topstep.execute_strategy_action(
+                    action,
+                    contract_id=self.contract_id,
+                    enable_orders=TOPSTEP_ENABLE_ORDERS,
+                )
+                if result:
+                    await self.broadcast({"type": "broker", "data": result})
+                    if self.diag:
+                        self.diag.info("broker", **_flatten_broker_log(result))
+                    broker = result.get("broker") or {}
+                    if broker.get("success") is False:
+                        if self.engine:
+                            self.engine.abort_pyramid_add(ts=datetime.now(EASTERN))
+                        await self.broadcast({
+                            "type": "status",
+                            "message": "Broker pyramid add rejected — kept base unit",
+                        })
+                    elif not result.get("skipped"):
+                        new_stop = int(action.get("new_stop") or 0)
+                        tot_qty = int(action.get("total_qty") or 0)
+                        if new_stop > 0 and tot_qty > 0:
+                            await self.update_live_stop_order(
+                                new_stop, size=tot_qty, reason="pyramid_add"
+                            )
+
+            for action in stop_updates:
+                new_stop = int(action.get("price") or 0)
+                if new_stop > 0:
+                    await self.update_live_stop_order(
+                        new_stop,
+                        reason=str(action.get("reason") or "trail"),
+                    )
+
             if exits:
                 flatten = any(
                     a.get("reason") in (
                         "session_close",
                         "manual_close",
                         "external_flat",
+                        "daily_profit_cap",
                     )
                     for a in exits
                 )
@@ -4049,6 +5098,8 @@ class ConnectionManager:
                     self.value_area,
                     all_bars,
                     end_before=first_ts,  # py3.9+: to_thread passes kwargs
+                    vwap=self.engine.vwap,
+                    tpo=self.engine.tpo,
                 )
             # Prefer exact ticks for the covered range
             profile2, last2, ticks_used = await asyncio.to_thread(
@@ -4057,6 +5108,8 @@ class ConnectionManager:
                 ts_arr,
                 px_arr,
                 vol_arr,
+                vwap=self.engine.vwap,
+                tpo=self.engine.tpo,
             )
             if profile2:
                 profile = profile2
@@ -4067,7 +5120,11 @@ class ConnectionManager:
                 contract_id, rth_open, end
             )
             profile, last_close, bars_used = await asyncio.to_thread(
-                seed_value_area_from_bars, self.value_area, all_bars
+                seed_value_area_from_bars,
+                self.value_area,
+                all_bars,
+                vwap=self.engine.vwap,
+                tpo=self.engine.tpo,
             )
 
         ts = end
@@ -4078,12 +5135,20 @@ class ConnectionManager:
                 px = price_to_ticks(last_close)
                 self.engine.prev_price = px
                 self.engine.mark_price = px
-                if px > poc:
+                ref_poc = (
+                    self.engine.tpo.poc
+                    if self.engine.strategy_mode == "xfa_breakout" and self.engine.tpo.poc > 0
+                    else poc
+                )
+                if px > ref_poc:
                     self.engine.origin = 1
-                elif px < poc:
+                elif px < ref_poc:
                     self.engine.origin = -1
                 else:
                     self.engine.origin = 0
+                if self.engine.strategy_mode == "combine_vwap":
+                    hi_b, lo_b = self.engine.vwap.band_ticks(1.5)
+                    self.engine._was_inside_vwap = bool(hi_b > 0 and lo_b > 0 and lo_b < px < hi_b)
             await self._broadcast_live_tick(
                 last_close or ticks_to_price(poc), ts, force=True
             )
@@ -4425,6 +5490,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         session_date=data.get("session_date"),
                         speed=data.get("speed", 50),
                         test_mode=data.get("test_mode"),
+                        strategy_mode=data.get("strategy_mode"),
                     )
                     label = mode
                     if mode == "replay":
@@ -4581,10 +5647,39 @@ async def start_strategy_http(payload: StartStrategyRequest):
             mode=payload.mode,
             session_date=payload.session_date,
             speed=payload.speed,
+            strategy_mode=payload.strategy_mode,
         )
-        return {"success": True, "mode": payload.mode}
+        return {
+            "success": True,
+            "mode": payload.mode,
+            "strategy_mode": STRATEGY_MODE,
+        }
     except Exception as e:
         manager.running = False
+        return {"success": False, "error": str(e)}
+
+
+@app.get("/api/strategy/mode")
+async def get_strategy_mode_api():
+    """Current strategy mode (value_area | combine_vwap | xfa_breakout) and metadata."""
+    return {"success": True, **instrument_status()}
+
+
+@app.post("/api/strategy/mode")
+async def set_strategy_mode_api(payload: StrategyModeRequest):
+    """Switch active strategy mode. Blocked while a strategy is running."""
+    if manager.running:
+        return {
+            "success": False,
+            "error": "Stop the strategy before changing strategy mode",
+        }
+    try:
+        info = apply_strategy_mode(
+            payload.strategy_mode,
+            size_scale=payload.size_scale,
+        )
+        return {"success": True, **info}
+    except (KeyError, ValueError) as e:
         return {"success": False, "error": str(e)}
 
 
@@ -4610,6 +5705,8 @@ async def set_instrument_api(payload: InstrumentRequest):
             enabled=payload.enabled,
             size_scale=payload.size_scale,
         )
+        if payload.size_scale is not None:
+            _save_strategy_mode(STRATEGY_MODE, SIZE_SCALE)
         # Clear Topstep client so next live start re-resolves the contract
         if manager.topstep:
             try:
