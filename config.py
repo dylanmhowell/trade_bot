@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     # (still only against whatever account Topstep returns — often simulated)
     topstep_enable_orders: bool = True
 
+    # Always collect live trade ticks whenever main.py is running and CME
+    # futures are open, even when the trading strategy is stopped/paused.
+    enable_bg_tick_collector: bool = True
+
     # Instrument: mnq | mes (loads dollar-matched champion geometry)
     instrument: str = "mnq"
 

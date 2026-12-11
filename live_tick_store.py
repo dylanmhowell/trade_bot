@@ -16,7 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import struct
-from datetime import datetime
+from datetime import datetime, time as dtime
 from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -24,9 +24,30 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 EASTERN = ZoneInfo("America/New_York")
+CME_DAILY_CLOSE = dtime(17, 0)
+CME_DAILY_OPEN = dtime(18, 0)
 RECORD_FMT = "<qii"
 RECORD_SIZE = struct.calcsize(RECORD_FMT)
 DEFAULT_ROOT = Path("output/live/ticks")
+
+
+def is_futures_market_open(now: Optional[datetime] = None) -> bool:
+    """True during CME Globex equity-index futures hours (ET).
+
+    Schedule: Sun 18:00 ET → Fri 17:00 ET with a daily maintenance break
+    17:00–18:00 ET Monday through Thursday; closed all day Saturday.
+    """
+    dt = (now if now is not None else datetime.now(EASTERN)).astimezone(EASTERN)
+    wd = dt.weekday()  # Mon=0 .. Sun=6
+    t = dt.time()
+    if wd == 5:  # Saturday
+        return False
+    if wd == 6:  # Sunday
+        return t >= CME_DAILY_OPEN
+    if wd == 4:  # Friday
+        return t < CME_DAILY_CLOSE
+    # Monday–Thursday: closed only during 17:00–18:00 ET maintenance break
+    return not (CME_DAILY_CLOSE <= t < CME_DAILY_OPEN)
 
 
 def day_path(
