@@ -148,6 +148,26 @@ button:not(:disabled):hover {
   border-color: color-mix(in srgb, var(--red) 40%, var(--border));
 }
 
+.pill.accent {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+}
+
+.pill.accent .pill-dot {
+  background: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-dim);
+}
+
+.pill.muted .pill-dot {
+  background: var(--text-dim);
+  box-shadow: none;
+}
+
+.atr5m-pill {
+  font-family: var(--mono);
+  font-size: 0.78rem;
+}
+
 .session-banner {
   margin: -8px 0 18px;
   padding: 12px 14px;
@@ -541,6 +561,13 @@ button:not(:disabled):hover {
   font-size: 1.35rem;
   font-weight: 500;
   letter-spacing: -0.02em;
+}
+
+.stat-sub {
+  margin-top: 4px;
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  color: var(--text-dim);
 }
 
 .profile-panel,

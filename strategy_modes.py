@@ -470,3 +470,174 @@ class DevelopingTpoProfile:
             "total_tpos": int(self.total),
             "bracket": int(self.current_bracket),
         }
+
+
+class RollingFiveMinAtrTracker:
+    """Rolling past-hour 5-minute Average True Range (informational indicator).
+
+    Builds 5-minute OHLC bars from ticks or sub-/equal-interval bars and
+    computes the mean True Range across completed 5-minute bars within the
+    past 60 minutes (up to 12 completed bars).
+    """
+
+    def __init__(self, bar_secs: int = 300, window_secs: int = 3600):
+        self.bar_secs = int(bar_secs)
+        self.window_secs = int(window_secs)
+        self.window_bars = max(1, self.window_secs // self.bar_secs)
+        self._bar_bucket: Optional[int] = None
+        self._bar_high: int = 0
+        self._bar_low: int = 0
+        self._bar_close: int = 0
+        self._prev_close: Optional[int] = None
+        self._prev_bucket: Optional[int] = None
+        self._completed: deque[tuple[int, float]] = deque()
+
+    def reset(self) -> None:
+        self._bar_bucket = None
+        self._bar_high = 0
+        self._bar_low = 0
+        self._bar_close = 0
+        self._prev_close = None
+        self._prev_bucket = None
+        self._completed.clear()
+
+    def _compute_tr(
+        self,
+        bucket: int,
+        high_ticks: int,
+        low_ticks: int,
+        prev_close: Optional[int],
+        prev_bucket: Optional[int],
+    ) -> float:
+        hl = float(high_ticks - low_ticks)
+        if (
+            prev_close is not None
+            and prev_bucket is not None
+            and 0 < (bucket - prev_bucket) <= self.window_secs
+        ):
+            return float(
+                max(hl, abs(high_ticks - prev_close), abs(low_ticks - prev_close))
+            )
+        return hl
+
+    def _close_current_bar(self) -> None:
+        if self._bar_bucket is None:
+            return
+        tr = self._compute_tr(
+            self._bar_bucket,
+            self._bar_high,
+            self._bar_low,
+            self._prev_close,
+            self._prev_bucket,
+        )
+        self._completed.append((self._bar_bucket, tr))
+        self._prev_close = self._bar_close
+        self._prev_bucket = self._bar_bucket
+        self._bar_bucket = None
+
+    def _prune(self, ref_bucket: int) -> None:
+        cutoff = ref_bucket - self.window_secs
+        while self._completed and self._completed[0][0] < cutoff:
+            self._completed.popleft()
+
+    def add_bar(
+        self,
+        high_ticks: int,
+        low_ticks: int,
+        close_ticks: int,
+        ts: datetime,
+    ) -> bool:
+        """Fold a tick or OHLC bar into the 5m bar tracker.
+
+        Returns True when this update closed a prior 5m bar.
+        """
+        hi = int(high_ticks)
+        lo = int(low_ticks)
+        cl = int(close_ticks)
+        if hi < lo:
+            lo, hi = hi, lo
+        if hi <= 0 or lo <= 0:
+            return False
+
+        sec = int(ts.timestamp())
+        bucket = (sec // self.bar_secs) * self.bar_secs
+        closed_bar = False
+
+        if self._bar_bucket is not None:
+            if bucket < self._bar_bucket - self.window_secs:
+                self.reset()
+            elif bucket < self._bar_bucket:
+                return False
+
+        if self._bar_bucket is None:
+            self._bar_bucket = bucket
+            self._bar_high = hi
+            self._bar_low = lo
+            self._bar_close = cl
+        elif bucket > self._bar_bucket:
+            self._close_current_bar()
+            closed_bar = True
+            self._bar_bucket = bucket
+            self._bar_high = hi
+            self._bar_low = lo
+            self._bar_close = cl
+        else:
+            if hi > self._bar_high:
+                self._bar_high = hi
+            if lo < self._bar_low:
+                self._bar_low = lo
+            self._bar_close = cl
+
+        self._prune(bucket)
+        return closed_bar
+
+    def add_tick(self, price_ticks: int, ts: datetime) -> bool:
+        px = int(price_ticks)
+        return self.add_bar(px, px, px, ts)
+
+    @property
+    def bar_count(self) -> int:
+        return len(self._completed)
+
+    def snapshot(self, now: Optional[datetime] = None) -> dict[str, Any]:
+        """Non-mutating snapshot of past-hour 5m ATR."""
+        if now is not None:
+            ref_bucket = (int(now.timestamp()) // self.bar_secs) * self.bar_secs
+            cutoff = ref_bucket - self.window_secs
+            trs = [tr for b, tr in self._completed if cutoff <= b < ref_bucket]
+            cur_range: Optional[float] = None
+            if self._bar_bucket is not None:
+                if cutoff <= self._bar_bucket < ref_bucket:
+                    trs.append(
+                        self._compute_tr(
+                            self._bar_bucket,
+                            self._bar_high,
+                            self._bar_low,
+                            self._prev_close,
+                            self._prev_bucket,
+                        )
+                    )
+                elif self._bar_bucket == ref_bucket:
+                    cur_range = (self._bar_high - self._bar_low) / 4.0
+        else:
+            trs = [tr for _, tr in self._completed]
+            cur_range = (
+                (self._bar_high - self._bar_low) / 4.0
+                if self._bar_bucket is not None
+                else None
+            )
+
+        n = len(trs)
+        avg_ticks = (sum(trs) / float(n)) if n > 0 else None
+        return {
+            "pts": round(avg_ticks / 4.0, 2) if avg_ticks is not None else None,
+            "ticks": round(avg_ticks, 2) if avg_ticks is not None else None,
+            "bars": n,
+            "window_bars": self.window_bars,
+            "warm": n >= self.window_bars,
+            "bar_minutes": self.bar_secs // 60,
+            "window_minutes": self.window_secs // 60,
+            "current_bar_range_pts": (
+                round(cur_range, 2) if cur_range is not None else None
+            ),
+        }

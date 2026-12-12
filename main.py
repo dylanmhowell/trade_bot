@@ -28,6 +28,7 @@ from live_log import LiveDiagLog
 from strategy_modes import (
     DevelopingTpoProfile,
     DevelopingVwapTracker,
+    RollingFiveMinAtrTracker,
     dynamic_lots_for_atr_risk,
     get_strategy_mode,
     list_strategy_modes,
@@ -51,6 +52,7 @@ from topstep_live import (
     DevelopingValueArea,
     TopstepMarketHub,
     price_to_ticks,
+    seed_atr_5m_from_bars,
     seed_value_area_from_bars,
     seed_value_area_from_ticks,
     ticks_to_price,
@@ -753,6 +755,7 @@ class KTwoLot60Engine:
         self.profile = Profile()
         self.vwap = DevelopingVwapTracker()
         self.tpo = DevelopingTpoProfile()
+        self.atr_5m = RollingFiveMinAtrTracker()
         self.position: Optional[Position] = None
         self.origin = 0           # 1 = above POC, -1 = below POC
         self.prev_price: Optional[int] = None
@@ -835,6 +838,7 @@ class KTwoLot60Engine:
         if is_rth:
             self._note_rth_range(price, ts)
         self._update_atr_bars(price, ts, is_rth)
+        self.atr_5m.add_tick(price, ts)
         if is_rth and volume > 0:
             self.cvd.add(
                 price,
@@ -2733,6 +2737,7 @@ class KTwoLot60Engine:
                 "warm": atr_warm,
                 "min_atr5_pts": min_atr5 / 4.0,
             },
+            "atr_5m_1h": self.atr_5m.snapshot(),
             "profile": {
                 "poc": self.profile.poc / 4.0,
                 "vah": self.profile.vah / 4.0,
@@ -3616,6 +3621,8 @@ class ConnectionManager:
             "last_tick_at": None,
             "error": None,
         }
+        self.bg_atr_5m = RollingFiveMinAtrTracker()
+        self._bg_atr_5m_instrument: str = INSTRUMENT
 
     def _clear_working_exits(self):
         self.working_exits = {"tp1": None, "opp": None, "stop": None}
@@ -3752,6 +3759,10 @@ class ConnectionManager:
         if not self.engine:
             return None
         status = self.engine.get_status()
+        if self.mode == "live":
+            status["atr_5m_1h"] = self.engine.atr_5m.snapshot(
+                now=datetime.now(EASTERN)
+            )
         status["broker"] = dict(self.broker_snapshot)
         status["topstep_session"] = dict(self.topstep_session)
         status["working_exits"] = {
@@ -5183,6 +5194,47 @@ class ConnectionManager:
             trade.raw_price, trade.timestamp, force=bool(actions)
         )
 
+    async def _seed_atr_5m_tracker(
+        self,
+        tracker: RollingFiveMinAtrTracker,
+        client: Optional[TopstepClient],
+        contract_id: Optional[str],
+        now: Optional[datetime] = None,
+    ) -> int:
+        """Best-effort seed of rolling past-hour 5m ATR from Topstep 5m bars."""
+        if not client or not contract_id or not hasattr(client, "retrieve_bars"):
+            return 0
+        ref = now or datetime.now(EASTERN)
+        start = ref - timedelta(minutes=70)
+        try:
+            bars = await client.retrieve_bars(
+                contract_id=contract_id,
+                start_time=start.astimezone(timezone.utc),
+                end_time=ref.astimezone(timezone.utc),
+                unit=2,
+                unit_number=5,
+                limit=20,
+                live=TOPSTEP_CONTRACT_LIVE,
+                include_partial_bar=True,
+            )
+        except Exception as exc:
+            logger.debug("5m ATR bar seed failed: %s", exc)
+            return 0
+        if not bars:
+            return 0
+        return await asyncio.to_thread(seed_atr_5m_from_bars, tracker, bars)
+
+    def current_atr_5m_snapshot(self) -> dict:
+        """Current rolling past-hour 5m ATR snapshot for UI and API."""
+        if self.running and self.engine is not None:
+            if self.mode == "live":
+                return self.engine.atr_5m.snapshot(now=datetime.now(EASTERN))
+            return self.engine.atr_5m.snapshot()
+        if self._bg_atr_5m_instrument != INSTRUMENT:
+            self.bg_atr_5m.reset()
+            self._bg_atr_5m_instrument = INSTRUMENT
+        return self.bg_atr_5m.snapshot(now=datetime.now(EASTERN))
+
     async def _seed_live_value_area(self, contract_id: str) -> dict:
         """Rebuild today's RTH VA: prefer stored live ticks; bars only for gaps."""
         now = datetime.now(EASTERN)
@@ -5191,6 +5243,13 @@ class ConnectionManager:
         rth_open = datetime.combine(day, RTH_START, tzinfo=EASTERN)
         rth_end = datetime.combine(day, RTH_END, tzinfo=EASTERN)
         end = min(now, rth_end)
+
+        # Seed informational past-hour 5m ATR even pre-RTH or early in RTH.
+        atr_5m_bars_seeded = 0
+        if self.engine is not None:
+            atr_5m_bars_seeded = await self._seed_atr_5m_tracker(
+                self.engine.atr_5m, self.topstep, contract_id, now=now
+            )
 
         if now < rth_open:
             return {
@@ -5227,6 +5286,11 @@ class ConnectionManager:
         profile = None
         last_close = None
         bar_end = end
+        fallback_atr_5m = (
+            self.engine.atr_5m
+            if self.engine is not None and atr_5m_bars_seeded == 0
+            else None
+        )
 
         # Gap before first stored tick → Topstep bars only for that window
         if len(ts_arr) > 0:
@@ -5250,6 +5314,7 @@ class ConnectionManager:
                     end_before=first_ts,  # py3.9+: to_thread passes kwargs
                     vwap=self.engine.vwap,
                     tpo=self.engine.tpo,
+                    atr_5m=fallback_atr_5m,
                 )
             # Prefer exact ticks for the covered range
             profile2, last2, ticks_used = await asyncio.to_thread(
@@ -5260,6 +5325,7 @@ class ConnectionManager:
                 vol_arr,
                 vwap=self.engine.vwap,
                 tpo=self.engine.tpo,
+                atr_5m=fallback_atr_5m,
             )
             if profile2:
                 profile = profile2
@@ -5275,6 +5341,7 @@ class ConnectionManager:
                 all_bars,
                 vwap=self.engine.vwap,
                 tpo=self.engine.tpo,
+                atr_5m=fallback_atr_5m,
             )
 
         ts = end
@@ -5556,6 +5623,7 @@ class ConnectionManager:
     def bg_tick_collector_status(self) -> dict:
         """Snapshot of tick recording status across live and background modes."""
         market_open = is_futures_market_open()
+        atr_5m = self.current_atr_5m_snapshot()
         if self.running and self.mode == "live":
             collecting = self.tick_store is not None
             return {
@@ -5568,12 +5636,14 @@ class ConnectionManager:
                 "contract_id": self.contract_id,
                 "ticks_saved": self._live_ticks_saved,
                 "last_tick_at": self._live_last_tick_at,
+                "atr_5m_1h": atr_5m,
                 "error": None,
             }
         snap = dict(self._bg_collector_status)
         snap["enabled"] = ENABLE_BG_TICK_COLLECTOR
         snap["source"] = "background"
         snap["market_open"] = market_open
+        snap["atr_5m_1h"] = atr_5m
         return snap
 
     async def _broadcast_bg_collector_status(self) -> None:
@@ -5794,6 +5864,12 @@ class ConnectionManager:
                     continue
 
                 bg_store = LiveTickStore(active_instrument)
+                if self._bg_atr_5m_instrument != active_instrument:
+                    self.bg_atr_5m.reset()
+                    self._bg_atr_5m_instrument = active_instrument
+                await self._seed_atr_5m_tracker(
+                    self.bg_atr_5m, client, contract_id
+                )
                 bg_queue: asyncio.Queue = asyncio.Queue(maxsize=10000)
                 self._bg_queue = bg_queue
                 loop = asyncio.get_running_loop()
@@ -5881,6 +5957,10 @@ class ConnectionManager:
                                         trade.timestamp.isoformat()
                                     )
                                     dirty = True
+                                    if self.bg_atr_5m.add_tick(
+                                        int(trade.price_ticks), trade.timestamp
+                                    ):
+                                        await self._broadcast_bg_collector_status()
                                 except OSError as exc:
                                     logger.warning(
                                         "Background tick append failed: %s",
@@ -6256,6 +6336,16 @@ async def get_tick_collector_api():
     return {"success": True, **manager.bg_tick_collector_status()}
 
 
+@app.get("/api/atr-5m")
+async def get_atr_5m_api():
+    """Informational past-hour 5-minute ATR snapshot."""
+    return {
+        "success": True,
+        "instrument": INSTRUMENT,
+        **manager.current_atr_5m_snapshot(),
+    }
+
+
 @app.get("/api/strategy/instrument")
 async def get_instrument_api():
     return {"success": True, **instrument_status()}
@@ -6281,6 +6371,9 @@ async def set_instrument_api(payload: InstrumentRequest):
         )
         if payload.size_scale is not None:
             _save_strategy_mode(STRATEGY_MODE, SIZE_SCALE)
+        if manager._bg_atr_5m_instrument != INSTRUMENT:
+            manager.bg_atr_5m.reset()
+            manager._bg_atr_5m_instrument = INSTRUMENT
         # Clear Topstep client so next live start / bg collector re-resolves contract
         if manager.topstep:
             try:

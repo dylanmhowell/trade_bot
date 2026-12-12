@@ -66,6 +66,7 @@ function App() {
   const [cvdDivFilter, setCvdDivFilter] = useState(false);
   const [cvdBusy, setCvdBusy] = useState(false);
   const [tickCollector, setTickCollector] = useState(null);
+  const [atr5m, setAtr5m] = useState(null);
   const wsRef = useRef(null);
   const soundOnRef = useRef(true);
 
@@ -132,7 +133,19 @@ function App() {
           const tcRes = await fetch('/api/tick-collector');
           if (tcRes.ok) {
             const tcData = await tcRes.json();
-            if (!cancelled && tcData.success) setTickCollector(tcData);
+            if (!cancelled && tcData.success) {
+              setTickCollector(tcData);
+              if (tcData.atr_5m_1h) setAtr5m(tcData.atr_5m_1h);
+            }
+          }
+        } catch {
+          // Optional on older backend before restart
+        }
+        try {
+          const a5Res = await fetch('/api/atr-5m');
+          if (a5Res.ok) {
+            const a5Data = await a5Res.json();
+            if (!cancelled && a5Data.success) setAtr5m(a5Data);
           }
         } catch {
           // Optional on older backend before restart
@@ -193,6 +206,7 @@ function App() {
       );
       setSizeScale(Math.max(1, Math.min(4, Number(data.size_scale) || scale)));
       setInstrumentInfo(data);
+      setAtr5m(null);
       await loadSessions(active);
       const lots = Number(data.lots) || 2 * scale;
       const tp1 = Number(data.tp1_lots) || Math.max(1, Math.floor(lots / 2));
@@ -633,6 +647,9 @@ function App() {
       case 'tick_collector':
         if (msg.data) {
           setTickCollector(msg.data);
+          if (msg.data.atr_5m_1h) {
+            setAtr5m(msg.data.atr_5m_1h);
+          }
         }
         break;
       case 'status':
@@ -748,6 +765,9 @@ function App() {
     !running &&
     (mode !== 'replay' || Boolean(sessionDate));
   const liveSession = resolveTopstepSession(topstepSession, status);
+  const activeAtr5m = running
+    ? (status?.atr_5m_1h ?? null)
+    : (status?.atr_5m_1h || atr5m);
 
   const activeStrategyMode = status?.strategy_mode || strategyMode || 'value_area';
   const activeStrategyLabel =
@@ -776,6 +796,24 @@ function App() {
             <span className="pill-dot" />
             {connected ? 'UI connected' : 'UI disconnected'}
           </div>
+          {!status && (
+            <div
+              className={`pill atr5m-pill ${
+                activeAtr5m?.warm
+                  ? 'accent'
+                  : activeAtr5m?.pts != null
+                    ? 'warn'
+                    : 'muted'
+              }`}
+              title={formatAtr5mHint(activeAtr5m, instrumentInfo?.tick_value)}
+            >
+              <span className="pill-dot" />
+              1h 5m ATR {formatAtr5mValue(activeAtr5m)}
+              {activeAtr5m?.pts != null && !activeAtr5m.warm
+                ? ` (${activeAtr5m.bars}/${activeAtr5m.window_bars || 12})`
+                : ''}
+            </div>
+          )}
           {tickCollector && tickCollector.enabled && (
             <div
               className={`pill ${tickCollector.collecting ? 'online' : ''}`}
@@ -1323,6 +1361,22 @@ function App() {
               title="Commission"
               value={`$${Number(status.total_commission || 0).toFixed(2)}`}
             />
+            <StatusCard
+              title="1h 5m ATR"
+              value={formatAtr5mValue(status.atr_5m_1h)}
+              sub={formatAtr5mSub(status.atr_5m_1h)}
+              color={
+                status.atr_5m_1h?.pts != null
+                  ? status.atr_5m_1h.warm
+                    ? 'var(--accent)'
+                    : 'var(--amber)'
+                  : 'var(--text-dim)'
+              }
+              hint={formatAtr5mHint(
+                status.atr_5m_1h,
+                instrumentInfo?.tick_value
+              )}
+            />
           </section>
         </>
       )}
@@ -1519,15 +1573,46 @@ function App() {
   );
 }
 
-function StatusCard({ title, value, color = 'var(--text)', hint }) {
+function StatusCard({ title, value, sub, color = 'var(--text)', hint }) {
   return (
     <div className="stat-card" style={{ '--card-accent': color }} title={hint}>
       <div className="stat-label">{title}</div>
       <div className="stat-value" style={{ color }}>
         {value}
       </div>
+      {sub && <div className="stat-sub">{sub}</div>}
     </div>
   );
+}
+
+function formatAtr5mValue(info) {
+  if (!info || info.pts == null) return '—';
+  return `${Number(info.pts).toFixed(2)} pt`;
+}
+
+function formatAtr5mSub(info) {
+  const windowBars = Number(info?.window_bars || 12);
+  const bars = Number(info?.bars || 0);
+  if (bars <= 0) return `0/${windowBars} bars`;
+  return `${bars}/${windowBars} bars`;
+}
+
+function formatAtr5mHint(info, tickValue) {
+  const windowBars = Number(info?.window_bars || 12);
+  const bars = Number(info?.bars || 0);
+  if (!info || info.pts == null) {
+    return `Past hour 5-minute ATR (${bars}/${windowBars} completed 5m bars). Waiting for a completed 5m bar. Informational only.`;
+  }
+  const pts = Number(info.pts);
+  const dollars =
+    tickValue != null && Number.isFinite(Number(tickValue))
+      ? ` · $${(pts * 4 * Number(tickValue)).toFixed(2)}/lot`
+      : '';
+  const curBar =
+    info.current_bar_range_pts != null
+      ? ` · current 5m bar ${Number(info.current_bar_range_pts).toFixed(2)} pt`
+      : '';
+  return `Past hour 5-minute ATR: ${pts.toFixed(2)} pt (${bars}/${windowBars} completed 5m bars${dollars}${curBar}). Informational only.`;
 }
 
 function snapTick(price) {
