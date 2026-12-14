@@ -21,6 +21,7 @@ from pydantic import BaseModel
 from zoneinfo import ZoneInfo
 
 from backtest_va import from_100ns
+from cloud_levels import fetch_cloud_levels
 from config import settings
 from cvd import CvdTracker
 from instruments import champion_params, lots_for_dollar_scale, price_window
@@ -6513,6 +6514,20 @@ async def set_cvd_filters(payload: CvdFilterRequest):
         )
     except Exception as e:
         return {"success": False, "error": str(e)}
+
+
+@app.get("/api/cloud-levels")
+async def get_cloud_levels(instrument: Optional[str] = None, refresh: bool = False):
+    """DroidSpy options cloud levels for chart overlay only (no strategy use)."""
+    try:
+        inst = (instrument or INSTRUMENT or "mnq").strip().lower()
+        return await fetch_cloud_levels(inst, force=bool(refresh))
+    except Exception as e:
+        return {
+            "success": False,
+            "error": str(e),
+            "visual_only": True,
+        }
 
 
 if __name__ == "__main__":
