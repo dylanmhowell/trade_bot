@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<title>ORB ATR tick verify</title>
+<style>
+body { font-family: var(--font-sans); color: var(--foreground); margin: 0; padding: 0; }
+.wrap { max-width: 720px; }
+h1 { font-size: 20px; font-weight: 650; margin: 0 0 6px; }
+.sub { color: var(--muted-foreground); font-size: 13px; line-height: 1.45; margin: 0 0 14px; }
+.card {
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 16px; margin-bottom: 12px;
+}
+h2 {
+  font-size: 12px; color: var(--muted-foreground); margin: 0 0 10px;
+  text-transform: uppercase; letter-spacing: .04em;
+}
+table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+th, td { padding: 5px 6px; border-bottom: 1px solid var(--border); text-align: right; }
+th { color: var(--muted-foreground); font-weight: 500; }
+td:first-child, th:first-child { text-align: left; }
+.pos { color: var(--success); }
+.neg { color: var(--destructive); }
+.note { font-size: 12px; color: var(--muted-foreground); line-height: 1.5; margin-top: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>Tick verification - 3 balanced ORB ATR variants</h1>
+<p class="sub">MNQ tick sessions (2026 winter / primary / Oct / OOS holdout). Prior ATR from previous tick day. Compared to 1s OOS from the NQ sweep.</p>
+
+<div class="card">
+<h2>Pooled tick vs 1s OOS</h2>
+<table>
+<tr>
+  <th>Variant</th><th>Tick n</th><th>Tick WR</th><th>Tick R</th><th>Tick pts</th><th>Tick PF</th>
+  <th>1s OOS R</th><th>1s OOS pts</th>
+</tr>
+<tr>
+  <td>ATR5 x1.5 long close</td><td>61</td><td>0.20</td>
+  <td class="neg">-0.106</td><td class="neg">-4.86</td><td>0.90</td>
+  <td class="pos">0.172</td><td class="pos">6.22</td>
+</tr>
+<tr>
+  <td>ATR5 x0.5 long TP2R</td><td>61</td><td>0.33</td>
+  <td class="neg">-0.007</td><td class="neg">-1.15</td><td>0.92</td>
+  <td class="pos">0.126</td><td class="pos">1.26</td>
+</tr>
+<tr>
+  <td>ATR5 x0.5 short TP1R</td><td>57</td><td>0.58</td>
+  <td class="pos">0.158</td><td class="pos">3.77</td><td>1.53</td>
+  <td class="pos">0.113</td><td class="pos">1.74</td>
+</tr>
+</table>
+</div>
+
+<div class="card">
+<h2>By dataset (tick expectancy pts)</h2>
+<table>
+<tr>
+  <th>Variant</th>
+  <th>Jan-Mar</th><th>Jun-Sep</th><th>Oct 1-26</th><th>Oct-Nov OOS</th>
+</tr>
+<tr>
+  <td>ATR5 x1.5 long close</td>
+  <td class="pos">+7.7 (15)</td>
+  <td class="neg">-23.2 (30)</td>
+  <td class="neg">-2.8 (4)</td>
+  <td class="pos">+24.6 (12)</td>
+</tr>
+<tr>
+  <td>ATR5 x0.5 long TP2R</td>
+  <td class="pos">+4.6 (15)</td>
+  <td class="neg">-5.7 (30)</td>
+  <td class="neg">-18.1 (4)</td>
+  <td class="pos">+8.7 (12)</td>
+</tr>
+<tr>
+  <td>ATR5 x0.5 short TP1R</td>
+  <td class="pos">+0.8 (18)</td>
+  <td class="pos">+8.2 (24)</td>
+  <td class="neg">-2.1 (12)</td>
+  <td class="pos">+9.2 (3)</td>
+</tr>
+</table>
+</div>
+
+<p class="note">Small 2026 sample (~60 trades/side). Both long variants that looked fine on 1s OOS flip negative on ticks (especially Jun-Sep). Short 0.5x ATR5 TP1R stays positive on ticks and 1s - provisional only, not proven.</p>
+</div>
+</body>
+</html>
