@@ -628,6 +628,134 @@ button:not(:disabled):hover {
   letter-spacing: -0.02em;
 }
 
+.section-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.section-title-row .section-title {
+  margin: 0;
+}
+
+.cloud-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cloud-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.cloud-toggle input {
+  accent-color: #a371f7;
+}
+
+.cloud-panel {
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, #a371f7 28%, var(--border));
+  background: color-mix(in srgb, #a371f7 7%, var(--bg));
+}
+
+.cloud-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-bottom: 10px;
+  font-size: 0.75rem;
+  color: var(--text-dim);
+}
+
+.cloud-meta-warn {
+  color: var(--amber);
+}
+
+.cloud-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cloud-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+}
+
+.cloud-chip em {
+  font-style: normal;
+  font-size: 0.68rem;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+}
+
+.cloud-chip strong {
+  font-weight: 500;
+}
+
+.cloud-chip.tone-call {
+  box-shadow: inset 3px 0 0 var(--green);
+}
+
+.cloud-chip.tone-call strong {
+  color: var(--green);
+}
+
+.cloud-chip.tone-put {
+  box-shadow: inset 3px 0 0 var(--red);
+}
+
+.cloud-chip.tone-put strong {
+  color: var(--red);
+}
+
+.cloud-chip.tone-neutral {
+  box-shadow: inset 3px 0 0 var(--blue);
+}
+
+.cloud-chip.tone-neutral strong {
+  color: var(--blue);
+}
+
+.cloud-chip.tone-amber {
+  box-shadow: inset 3px 0 0 var(--amber);
+}
+
+.cloud-chip.tone-amber strong {
+  color: var(--amber);
+}
+
+.cloud-chip.tone-flip {
+  box-shadow: inset 3px 0 0 #a371f7;
+}
+
+.cloud-chip.tone-flip strong {
+  color: #c4b5fd;
+}
+
+.cloud-chip-far {
+  opacity: 0.55;
+}
+
 .profile-row {
   display: flex;
   flex-wrap: wrap;

@@ -67,12 +67,62 @@ function App() {
   const [cvdBusy, setCvdBusy] = useState(false);
   const [tickCollector, setTickCollector] = useState(null);
   const [atr5m, setAtr5m] = useState(null);
+  const [cloudLevels, setCloudLevels] = useState(null);
+  const [showCloudLevels, setShowCloudLevels] = useState(true);
+  const [cloudBusy, setCloudBusy] = useState(false);
   const wsRef = useRef(null);
   const soundOnRef = useRef(true);
 
   useEffect(() => {
     soundOnRef.current = soundOn;
   }, [soundOn]);
+
+  const loadCloudLevels = async (inst, { refresh = false } = {}) => {
+    setCloudBusy(true);
+    try {
+      const q = new URLSearchParams({
+        instrument: inst || instrument || 'mnq',
+      });
+      if (refresh) q.set('refresh', 'true');
+      const res = await fetch(`/api/cloud-levels?${q}`);
+      const data = await res.json();
+      if (data?.success) setCloudLevels(data);
+      else if (data?.error) {
+        setCloudLevels((prev) =>
+          prev?.levels?.length
+            ? { ...prev, warning: data.error }
+            : { success: false, error: data.error, levels: [] }
+        );
+      }
+    } catch (err) {
+      setCloudLevels((prev) =>
+        prev?.levels?.length
+          ? { ...prev, warning: String(err?.message || err) }
+          : {
+              success: false,
+              error: String(err?.message || err),
+              levels: [],
+            }
+      );
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!connected) return undefined;
+    let cancelled = false;
+    (async () => {
+      if (!cancelled) await loadCloudLevels(instrument);
+    })();
+    const id = setInterval(() => {
+      if (!cancelled) loadCloudLevels(instrument);
+    }, 5 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [connected, instrument]);
 
   useEffect(() => {
     const ws = new WebSocket(WS_URL);
@@ -1480,7 +1530,34 @@ function App() {
       )}
 
       <section className="panel chart-panel">
-        <h3 className="section-title">Price (Eastern)</h3>
+        <div className="section-title-row">
+          <h3 className="section-title">Price (Eastern)</h3>
+          <div className="cloud-toolbar">
+            <label className="cloud-toggle" title="Options cloud levels — visual only">
+              <input
+                type="checkbox"
+                checked={showCloudLevels}
+                onChange={(e) => setShowCloudLevels(e.target.checked)}
+              />
+              Cloud levels
+            </label>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => loadCloudLevels(instrument, { refresh: true })}
+              disabled={!connected || cloudBusy}
+              title="Refresh from droidspydata.com"
+            >
+              {cloudBusy ? 'Refreshing…' : 'Refresh clouds'}
+            </button>
+          </div>
+        </div>
+        {showCloudLevels && (
+          <CloudLevelsPanel
+            info={cloudLevels}
+            lastPrice={status?.last_price ?? ticks[ticks.length - 1]?.price}
+          />
+        )}
         {status?.trade_levels?.runner_open && (
           <RunnerTpControl
             levels={status.trade_levels}
@@ -1516,6 +1593,7 @@ function App() {
               ticks={ticks}
               levels={status?.trade_levels}
               strategyMode={activeStrategyMode}
+              cloudLevels={showCloudLevels ? cloudLevels?.levels : null}
             />
           )}
         </div>
@@ -1619,8 +1697,53 @@ function snapTick(price) {
   return Math.round(Number(price) * 4) / 4;
 }
 
-function PriceChart({ ticks, levels, strategyMode = 'value_area' }) {
+const CLOUD_TONE_STROKE = {
+  call: '#3dd68c',
+  put: '#ff6b7a',
+  neutral: '#5b9cff',
+  amber: '#f0b429',
+  flip: '#a371f7',
+};
+
+/** Collapse duplicate prices; keep primary wall labels when stacked. */
+function dedupeCloudLevels(rows) {
+  const byPrice = new Map();
+  for (const row of rows || []) {
+    if (row?.price == null || !Number.isFinite(Number(row.price))) continue;
+    const px = Number(row.price);
+    const key = px.toFixed(2);
+    const prev = byPrice.get(key);
+    if (!prev) {
+      byPrice.set(key, { ...row, price: px, keys: [row.key] });
+      continue;
+    }
+    prev.keys.push(row.key);
+    if (row.primary && !prev.primary) {
+      prev.key = row.key;
+      prev.label = row.label;
+      prev.tone = row.tone;
+      prev.primary = true;
+    }
+  }
+  return Array.from(byPrice.values());
+}
+
+function cloudLevelsInDomain(rows, domain) {
+  if (!Array.isArray(domain) || domain[0] === 'auto') return [];
+  const [lo, hi] = domain;
+  return dedupeCloudLevels(rows).filter(
+    (r) => r.price >= lo && r.price <= hi
+  );
+}
+
+function PriceChart({
+  ticks,
+  levels,
+  strategyMode = 'value_area',
+  cloudLevels = null,
+}) {
   const domain = chartDomain(ticks, levels, strategyMode);
+  const visibleClouds = cloudLevelsInDomain(cloudLevels, domain);
   return (
     <ResponsiveContainer width="100%" height="100%">
       <LineChart data={ticks} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
@@ -1780,6 +1903,28 @@ function PriceChart({ ticks, levels, strategyMode = 'value_area' }) {
             />
           </>
         )}
+        {visibleClouds.map((row) => {
+          const stroke = CLOUD_TONE_STROKE[row.tone] || CLOUD_TONE_STROKE.neutral;
+          const label =
+            row.keys && row.keys.length > 1
+              ? `${row.key}+`
+              : row.key;
+          return (
+            <ReferenceLine
+              key={`cloud-${row.price}-${row.key}`}
+              y={row.price}
+              stroke={stroke}
+              strokeWidth={row.primary ? 1.25 : 1}
+              strokeDasharray={row.primary ? '6 3' : '2 5'}
+              strokeOpacity={row.primary ? 0.9 : 0.55}
+              label={
+                row.primary
+                  ? { value: label, fill: stroke, fontSize: 10, position: 'insideTopRight' }
+                  : undefined
+              }
+            />
+          );
+        })}
         {levels?.entry != null && (
           <ReferenceLine
             y={levels.entry}
@@ -1874,6 +2019,69 @@ function chartDomain(ticks, levels, strategyMode = 'value_area') {
   const hi = Math.max(...vals);
   const pad = Math.max((hi - lo) * 0.08, 4);
   return [lo - pad, hi + pad];
+}
+
+function CloudLevelsPanel({ info, lastPrice }) {
+  if (!info) {
+    return (
+      <div className="cloud-panel">
+        <div className="cloud-meta">Cloud levels · loading…</div>
+      </div>
+    );
+  }
+  if (!info.success && !(info.levels || []).length) {
+    return (
+      <div className="cloud-panel">
+        <div className="cloud-meta cloud-meta-warn">
+          Cloud levels unavailable{info.error ? `: ${info.error}` : ''}
+        </div>
+      </div>
+    );
+  }
+  const rows = [...(info.levels || [])].sort(
+    (a, b) => Number(b.price) - Number(a.price)
+  );
+  const near =
+    lastPrice != null && Number.isFinite(Number(lastPrice))
+      ? Number(lastPrice)
+      : null;
+  return (
+    <div className="cloud-panel">
+      <div className="cloud-meta">
+        <span>
+          Cloud levels · {(info.family || 'nq').toUpperCase()} · visual only
+        </span>
+        <span>
+          {info.data_date ? `date ${info.data_date}` : ''}
+          {info.last_update ? ` · updated ${info.last_update}` : ''}
+        </span>
+        {info.warning ? (
+          <span className="cloud-meta-warn"> · stale: {info.warning}</span>
+        ) : null}
+      </div>
+      <div className="cloud-chips">
+        {rows.map((row) => {
+          const dist =
+            near != null
+              ? Math.abs(Number(row.price) - near)
+              : null;
+          const far = dist != null && dist > 200;
+          return (
+            <div
+              key={`${row.key}-${row.price}`}
+              className={`cloud-chip tone-${row.tone || 'neutral'}${
+                far ? ' cloud-chip-far' : ''
+              }`}
+              title={row.label}
+            >
+              <em>{row.key}</em>
+              <strong>{Number(row.price).toFixed(2)}</strong>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 function RunnerTpControl({ levels, lastPrice, onCommit }) {

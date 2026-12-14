@@ -102,3 +102,7 @@ Previously `max(1, round(base_qty * 0.5))` rounded 3 base lots up to +2 add lots
 | P1 | 2026-11-28 |
 **How much tick history is “enough” before calling the edge proven.**
 Working bar: ≥1–2 years RTH across regimes for a believable claim; 3+ with locked rules + OOS / walk-forward for a stronger one. Current 2026 slices are develop/stress-test only — not proof. Revisit after more continuous MNQ/MES ticks land.
+
+| P2 | 2026-12-14 |
+**Whether DroidSpy cloud levels should ever gate entries or size.**
+Dashboard now overlays call/put walls, OI, HVN, and flip from droidspydata.com as visuals only (`GET /api/cloud-levels`). No strategy mode reads them. Revisit only after multi-session observation against MNQ/MES tape.
