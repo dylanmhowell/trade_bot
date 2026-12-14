@@ -103,7 +103,16 @@ Live diagnostics append to `output/live/YYYY-MM-DD.log`.
 
 ## Replay data
 
-Replay reads session files under `output/sessions/` (see `manifest.json`). Those artifacts are gitignored; generate them with the convert/backtest scripts in this repo if you need history locally.
+Replay reads session files under `output/sessions/` (see `manifest.json`). Those artifacts are gitignored; generate them with the convert/backtest scripts in this repo if you need history locally. Longer research sets live under `output/datasets/` (tick / ohlcv-1s).
+
+### Day features (IB / ATR)
+
+Build a one-row-per-RTH-day CSV for idea screens (IB range, IB break high/low/both, 5m & 15m ATR). Works from session folders or the long 1s parquet:
+
+```bash
+python day_features.py --sessions output/datasets/tick_2026-06-15_to_2026-09-10
+python day_features.py --parquet data/raw/NQ.parquet --out output/day_features_nq.csv
+```
 
 ## Repo layout
 
@@ -114,6 +123,7 @@ Replay reads session files under `output/sessions/` (see `manifest.json`). Those
 | `live_log.py` | Live session diagnostic log |
 | `config.py` | Settings from `.env` |
 | `frontend/` | Vite + React dashboard |
+| `day_features.py` | Per-day IB / ATR feature table for idea screens |
 | `sweep.py` / `backtest_va.py` | Offline research / variants |
 
 ## Safety
