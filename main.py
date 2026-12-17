@@ -8,7 +8,7 @@ import time as monotonic_time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
-from datetime import datetime, time as clock, timedelta, timezone
+from datetime import date, datetime, time as clock, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Optional, Union
@@ -138,14 +138,31 @@ BG_COLLECTOR_BACKOFF_MIN_SEC = 5.0
 BG_COLLECTOR_BACKOFF_MAX_SEC = 60.0
 
 
+_PRIOR_SESSION_CACHE: dict[str, tuple[int, int, Optional[dict]]] = {}
+_TICK_RECORD_DTYPE = np.dtype([("ts", "<i8"), ("price", "<i4"), ("vol", "<i4")])
+_TRUSTED_RTH_OPEN_CHUNK_BYTES = 4096 * RECORD_SIZE
+_TRUSTED_RTH_OPEN_CACHE: dict[tuple[str, str], dict] = {}
+
+
 def _read_prior_session() -> Optional[dict]:
-    if not PRIOR_SESSION_PATH.exists():
+    try:
+        st = PRIOR_SESSION_PATH.stat()
+    except OSError:
+        _PRIOR_SESSION_CACHE.pop(str(PRIOR_SESSION_PATH), None)
         return None
+    key = str(PRIOR_SESSION_PATH)
+    cached = _PRIOR_SESSION_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return dict(cached[2]) if cached[2] is not None else None
     try:
         raw = json.loads(PRIOR_SESSION_PATH.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, TypeError, ValueError):
-        return None
-    return raw if isinstance(raw, dict) else None
+        raw = None
+    val = raw if isinstance(raw, dict) else None
+    if len(_PRIOR_SESSION_CACHE) > 16:
+        _PRIOR_SESSION_CACHE.clear()
+    _PRIOR_SESSION_CACHE[key] = (st.st_mtime_ns, st.st_size, val)
+    return dict(val) if val is not None else None
 
 
 def _write_prior_session(payload: dict) -> None:
@@ -154,6 +171,7 @@ def _write_prior_session(payload: dict) -> None:
         json.dumps(payload, indent=2),
         encoding="utf-8",
     )
+    _PRIOR_SESSION_CACHE.pop(str(PRIOR_SESSION_PATH), None)
 
 
 def _prior_levels(raw: Optional[dict]) -> Optional[dict]:
@@ -193,25 +211,116 @@ def trusted_rth_open(instrument: str, day: str) -> Optional[float]:
     A later first print means the bot missed the open, so that price is not
     used as the gap reference.
     """
-    path = day_path(instrument, day)
     try:
-        if not path.exists() or path.stat().st_size < RECORD_SIZE:
+        day_date = date.fromisoformat(day)
+    except ValueError:
+        return None
+
+    path = day_path(instrument, day)
+    cache_key = (str(path), day)
+    try:
+        st = path.stat()
+    except OSError:
+        _TRUSTED_RTH_OPEN_CACHE.pop(cache_key, None)
+        return None
+
+    aligned_size = (st.st_size // RECORD_SIZE) * RECORD_SIZE
+    if aligned_size < RECORD_SIZE:
+        _TRUSTED_RTH_OPEN_CACHE.pop(cache_key, None)
+        return None
+
+    cached = _TRUSTED_RTH_OPEN_CACHE.get(cache_key)
+    if (
+        cached is not None
+        and cached["ino"] == st.st_ino
+        and aligned_size >= cached["scanned_bytes"]
+    ):
+        if cached["resolved"]:
+            if st.st_mtime_ns == cached["mtime_ns"] or st.st_size > cached["last_size"]:
+                cached["last_size"] = st.st_size
+                cached["mtime_ns"] = st.st_mtime_ns
+                return cached["value"]
+        elif (
+            aligned_size == cached["scanned_bytes"]
+            and st.st_mtime_ns == cached["mtime_ns"]
+        ):
             return None
+
+    rth_start_100ns = timestamp_100ns(
+        datetime.combine(day_date, RTH_START, tzinfo=EASTERN)
+    )
+    open_end_100ns = timestamp_100ns(
+        datetime.combine(day_date, OPEN_TRUST_END, tzinfo=EASTERN)
+    )
+    day_end_100ns = timestamp_100ns(
+        datetime.combine(day_date + timedelta(days=1), clock(0, 0), tzinfo=EASTERN)
+    )
+
+    try:
         with path.open("rb") as handle:
-            while True:
-                buf = handle.read(RECORD_SIZE)
-                if len(buf) < RECORD_SIZE:
-                    return None
-                ts, price, _volume = struct.unpack(RECORD_FMT, buf)
-                et = from_100ns(int(ts)).astimezone(EASTERN)
-                if et.date().isoformat() != day:
-                    continue
-                t = et.time()
-                if t < RTH_START:
-                    continue
-                if t >= OPEN_TRUST_END:
-                    return None
-                return round(int(price) / 4.0, 2)
+            first_rec = handle.read(RECORD_SIZE)
+            if len(first_rec) < RECORD_SIZE:
+                return None
+
+            if (
+                cached is not None
+                and cached["first_rec"] == first_rec
+                and aligned_size >= cached["scanned_bytes"]
+            ):
+                if cached["resolved"]:
+                    cached["ino"] = st.st_ino
+                    cached["last_size"] = st.st_size
+                    cached["mtime_ns"] = st.st_mtime_ns
+                    return cached["value"]
+                offset = cached["scanned_bytes"]
+            else:
+                offset = 0
+
+            handle.seek(offset)
+            while offset < aligned_size:
+                to_read = min(_TRUSTED_RTH_OPEN_CHUNK_BYTES, aligned_size - offset)
+                buf = handle.read(to_read)
+                n_rec = len(buf) // RECORD_SIZE
+                if n_rec <= 0:
+                    break
+                usable = n_rec * RECORD_SIZE
+                arr = np.frombuffer(buf, dtype=_TICK_RECORD_DTYPE, count=n_rec)
+                ts_col = arr["ts"]
+                in_rth = (ts_col >= rth_start_100ns) & (ts_col < day_end_100ns)
+                if np.any(in_rth):
+                    idx = int(np.argmax(in_rth))
+                    first_ts = int(ts_col[idx])
+                    value = (
+                        None
+                        if first_ts >= open_end_100ns
+                        else round(int(arr["price"][idx]) / 4.0, 2)
+                    )
+                    if len(_TRUSTED_RTH_OPEN_CACHE) > 32:
+                        _TRUSTED_RTH_OPEN_CACHE.clear()
+                    _TRUSTED_RTH_OPEN_CACHE[cache_key] = {
+                        "ino": st.st_ino,
+                        "first_rec": first_rec,
+                        "scanned_bytes": offset + (idx + 1) * RECORD_SIZE,
+                        "last_size": st.st_size,
+                        "mtime_ns": st.st_mtime_ns,
+                        "resolved": True,
+                        "value": value,
+                    }
+                    return value
+                offset += usable
+
+            if len(_TRUSTED_RTH_OPEN_CACHE) > 32:
+                _TRUSTED_RTH_OPEN_CACHE.clear()
+            _TRUSTED_RTH_OPEN_CACHE[cache_key] = {
+                "ino": st.st_ino,
+                "first_rec": first_rec,
+                "scanned_bytes": offset,
+                "last_size": st.st_size,
+                "mtime_ns": st.st_mtime_ns,
+                "resolved": False,
+                "value": None,
+            }
+            return None
     except OSError:
         return None
 
@@ -5077,17 +5186,21 @@ class ConnectionManager:
     ):
         if not self.engine:
             return
-        now = asyncio.get_running_loop().time()
+        loop = asyncio.get_running_loop()
+        now = loop.time()
         last = getattr(self, "_last_live_tick_broadcast", 0.0)
         if not force and (now - last) < 0.1:
             return
         self._last_live_tick_broadcast = now
-        await self.broadcast({
-            "type": "tick",
-            "price": price,
-            "timestamp": ts.isoformat(),
-            "status": self._engine_status_with_broker(),
-        })
+        try:
+            await self.broadcast({
+                "type": "tick",
+                "price": price,
+                "timestamp": ts.isoformat(),
+                "status": self._engine_status_with_broker(),
+            })
+        finally:
+            self._last_live_tick_broadcast = loop.time()
 
     def _append_live_tick(self, trade) -> None:
         """Persist print for VA rebuild / backtests (best-effort)."""
