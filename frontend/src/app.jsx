@@ -15,6 +15,32 @@ import { playTradeAction, playSessionLost } from './sounds.js';
 const WS_URL = `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/ws`;
 const ET = 'America/New_York';
 
+const FAVICON_PALETTES = {
+  live: { ring: '#3dd68c', bars: '#3dd68c', dot: '#3dd68c' },
+  paused: { ring: '#f0b429', bars: '#f0b429', dot: '#f0b429' },
+  replay: { ring: '#5b9cff', bars: '#5b9cff', dot: '#5b9cff' },
+  alert: { ring: '#ff6b7a', bars: '#ff6b7a', dot: '#ff6b7a' },
+  idle: { ring: '#3dd6c6', bars: '#3dd6c6', dot: null },
+};
+
+function buildFaviconDataUri(variant) {
+  const { ring, bars, dot } = FAVICON_PALETTES[variant] || FAVICON_PALETTES.idle;
+  const dotMarkup = dot
+    ? `<circle cx="49" cy="15" r="8" fill="${dot}" stroke="#0b0f14" stroke-width="3"/>`
+    : '';
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">` +
+    `<rect x="3" y="3" width="58" height="58" rx="14" fill="#0b0f14" stroke="${ring}" stroke-width="5"/>` +
+    `<rect x="14" y="15" width="14" height="5" rx="2.5" fill="#5f7085"/>` +
+    `<rect x="14" y="23" width="24" height="5" rx="2.5" fill="${bars}"/>` +
+    `<rect x="14" y="31" width="36" height="6" rx="3" fill="#e8eef6"/>` +
+    `<rect x="14" y="40" width="26" height="5" rx="2.5" fill="${bars}"/>` +
+    `<rect x="14" y="48" width="16" height="5" rx="2.5" fill="#5f7085"/>` +
+    dotMarkup +
+    `</svg>`;
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+}
+
 /** Format timestamps in US/Eastern so UI matches strategy rules. */
 function formatEtTime(value) {
   const d = value instanceof Date ? value : new Date(value);
@@ -76,6 +102,32 @@ function App() {
   useEffect(() => {
     soundOnRef.current = soundOn;
   }, [soundOn]);
+
+  const isDesync = Boolean(status?.broker?.desync);
+  const isEntriesPaused = Boolean(status?.entries_paused);
+  const topstepState = topstepSession?.state;
+  const faviconVariant = !connected
+    ? 'alert'
+    : running && mode === 'live'
+      ? isDesync || topstepState === 'lost'
+        ? 'alert'
+        : isEntriesPaused
+          ? 'paused'
+          : 'live'
+      : running
+        ? 'replay'
+        : 'idle';
+
+  useEffect(() => {
+    let link = document.querySelector("link[rel~='icon']");
+    if (!link) {
+      link = document.createElement('link');
+      link.rel = 'icon';
+      document.head.appendChild(link);
+    }
+    link.type = 'image/svg+xml';
+    link.href = buildFaviconDataUri(faviconVariant);
+  }, [faviconVariant]);
 
   const loadCloudLevels = async (inst, { refresh = false } = {}) => {
     setCloudBusy(true);
