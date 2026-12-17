@@ -95,6 +95,10 @@ Late 2026 tick testing + a 3,616-session (2010–2026) NQ study showed three iss
 **Floor XFA Breakout pyramid add size (`floor(base_qty * 0.5)`) for a strict ≥0R house-money floor.**
 Previously `max(1, round(base_qty * 0.5))` rounded 3 base lots up to +2 add lots (and added +1 on a 1-lot base), which caused a stop-out at the +0.5R unified floor to lose `-0.5R` instead of scratching at `0R` (seen on Dec 2 & Dec 3, 2026). `pyramid_add_lots()` now floors `base_qty * 0.5` (`1 → 0`, `2 → 1`, `3 → 1`, `4 → 2`, `5 → 2`), guaranteeing ≥0R on the +0.5R unified stop across every lot size.
 
+| 21 | 2026-12-17 |
+**Live seed binds `session_date`; None→today must not wipe VWAP/TPO.**
+`_seed_live_value_area` already rebuilt RTH VWAP + 30m TPO from stored ticks / Topstep bars, but left `engine.session_date` unset. The first live `on_tick` treated `None → today` as a day roll and called `vwap.reset()` / `tpo.reset()`, so Combine/XFA showed a few-point ±1.5σ band after every restart despite a successful seed log. After seeding, bind `engine.session_date` to the Eastern day, and only clear session-scoped state when rolling from a prior non-None date.
+
 ---
 
 ## Proposed, awaiting review

@@ -1066,29 +1066,34 @@ class KTwoLot60Engine:
         date = ts_et.date().isoformat()
 
         if date != self.session_date:
-            if self.session_date:
-                self._finalize_day_atr(self.session_date)
+            prev_session = self.session_date
+            if prev_session:
+                self._finalize_day_atr(prev_session)
             self.session_date = date
-            self._rth_high = None
-            self._rth_low = None
-            self._rth_open = None
-            self.daily_trades = []
-            self.daily_realized_cents = 0
-            self.equity_peak_cents = 0
-            self.max_drawdown_cents = 0
-            self.total_commission_cents = 0
-            self._reset_atr_intraday(date)
-            self.cvd.reset()
-            self.vwap.reset()
-            self.tpo.reset()
-            self._was_inside_vwap = False
-            self._cooldown_until = None
-            self._daily_profit_cap_hit = False
-            if not self.position:
-                self.state = State.FLAT
-                self.origin = 0
-                self.prev_price = None
-                self.mark_price = None
+            # None → today is the first tick (or post-seed bind), not a day
+            # boundary. Resetting here wiped live-seeded VWAP/TPO and left
+            # Combine/XFA with a few-seconds band width after every restart.
+            if prev_session is not None:
+                self._rth_high = None
+                self._rth_low = None
+                self._rth_open = None
+                self.daily_trades = []
+                self.daily_realized_cents = 0
+                self.equity_peak_cents = 0
+                self.max_drawdown_cents = 0
+                self.total_commission_cents = 0
+                self._reset_atr_intraday(date)
+                self.cvd.reset()
+                self.vwap.reset()
+                self.tpo.reset()
+                self._was_inside_vwap = False
+                self._cooldown_until = None
+                self._daily_profit_cap_hit = False
+                if not self.position:
+                    self.state = State.FLAT
+                    self.origin = 0
+                    self.prev_price = None
+                    self.mark_price = None
 
         # Persist today's ATR once RTH ends (bot may stop before midnight)
         if was_rth and not is_rth and self.session_date:
@@ -5483,6 +5488,11 @@ class ConnectionManager:
             await self._broadcast_live_tick(
                 last_close or ticks_to_price(poc), ts, force=True
             )
+
+        # Bind the engine to today's session so the first live on_tick does not
+        # treat None→today as a day roll and wipe seeded VWAP / 30m TPO.
+        if self.engine is not None:
+            self.engine.session_date = day_s
 
         parts = []
         if ticks_used:
