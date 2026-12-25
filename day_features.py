@@ -126,7 +126,26 @@ def _aggregate_ohlc_bars(
     bar_minutes: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Floor RTH minutes into bar_minutes buckets; return high/low/close arrays."""
+    n = int(minute_of_day.size)
+    if n == 0:
+        empty = np.zeros(0, dtype=np.float64)
+        return empty, empty, empty
     floored = (minute_of_day // bar_minutes) * bar_minutes
+    change = np.empty(n, dtype=np.bool_)
+    change[0] = True
+    if n > 1:
+        change[1:] = floored[1:] != floored[:-1]
+    starts = np.flatnonzero(change)
+    run_keys = floored[starts]
+    if run_keys.size == np.unique(run_keys).size:
+        ends = np.empty_like(starts)
+        ends[:-1] = starts[1:]
+        ends[-1] = n
+        highs = np.maximum.reduceat(high.astype(np.float64, copy=False), starts)
+        lows = np.minimum.reduceat(low.astype(np.float64, copy=False), starts)
+        closes = close[ends - 1].astype(np.float64, copy=False)
+        return highs, lows, closes
+
     order: list[int] = []
     buckets: dict[int, list[float]] = {}
     for key, h, l, c in zip(
