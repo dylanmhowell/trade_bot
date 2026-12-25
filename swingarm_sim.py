@@ -40,6 +40,20 @@ DEFAULT_NO_TRADE = [
     (15 * 60 + 40, 16 * 60),
 ]
 
+_NO_TRADE_LUT = np.array(
+    [
+        any((s <= m < e) if s < e else (m >= s or m < e) for s, e in DEFAULT_NO_TRADE)
+        for m in range(1440)
+    ],
+    dtype=np.bool_,
+)
+_EPOCH_ORDINAL = 719163  # date(1970, 1, 1).toordinal()
+_NS_PER_DAY = 86_400_000_000_000
+_SEVEN_HOURS_NS = 7 * 3600 * 1_000_000_000
+_NO_NEW_ENTRY_MIN = 14 * 60 + 50
+_FLATTEN_MIN = 15 * 60 + 5
+_REOPEN_MIN = 17 * 60
+
 
 @dataclass(frozen=True)
 class SwingArmParams:
@@ -206,32 +220,30 @@ class DayStats:
 
 def build_15s_bars(stamps: np.ndarray, prices_pts: np.ndarray) -> List[Bar15]:
     """Aggregate last-prints into completed 15s OHLC bars (close = last print)."""
-    if stamps.size == 0:
+    n = int(stamps.size)
+    if n == 0:
         return []
-    # Floor each stamp to 15s bucket in UTC epoch seconds.
+    # Floor each stamp to 15s bucket in UTC epoch seconds (vectorized).
     sec = (stamps // 10_000_000).astype(np.int64)
     bucket = (sec // BAR_SECONDS) * BAR_SECONDS
-    bars: List[Bar15] = []
-    i = 0
-    n = int(stamps.size)
-    while i < n:
-        b = int(bucket[i])
-        j = i + 1
-        while j < n and int(bucket[j]) == b:
-            j += 1
-        seg = prices_pts[i:j]
-        t_end = (b + BAR_SECONDS) * 10_000_000
-        bars.append(
-            Bar15(
-                t_end_100ns=int(t_end),
-                o=float(seg[0]),
-                h=float(np.max(seg)),
-                l=float(np.min(seg)),
-                c=float(seg[-1]),
-            )
-        )
-        i = j
-    return bars
+    change = np.empty(n, dtype=np.bool_)
+    change[0] = True
+    if n > 1:
+        change[1:] = bucket[1:] != bucket[:-1]
+    starts = np.flatnonzero(change)
+    ends = np.empty_like(starts)
+    ends[:-1] = starts[1:]
+    ends[-1] = n
+
+    t_ends = ((bucket[starts] + BAR_SECONDS) * 10_000_000).tolist()
+    opens = prices_pts[starts].tolist()
+    highs = np.maximum.reduceat(prices_pts, starts).tolist()
+    lows = np.minimum.reduceat(prices_pts, starts).tolist()
+    closes = prices_pts[ends - 1].tolist()
+    return [
+        Bar15(t_end_100ns=te, o=o, h=h, l=l, c=c)
+        for te, o, h, l, c in zip(t_ends, opens, highs, lows, closes)
+    ]
 
 
 class AtrTracker:
@@ -435,9 +447,8 @@ class SwingArmEngine:
         if rdd > self._realized_dd_today:
             self._realized_dd_today = rdd
 
-    def _roll_day_risk(self, dt: datetime) -> None:
-        sid = session_id_ct(dt)
-        if self.session_date == sid:
+    def _roll_day_risk_ord(self, sid_ord: int) -> None:
+        if self.session_date == sid_ord:
             return
         # close prior day stats peaks
         if self.cur_day:
@@ -445,7 +456,7 @@ class SwingArmEngine:
             ds.max_intraday_dd = max(ds.max_intraday_dd, self._max_dd_today)
             ds.max_day_start_dd = max(ds.max_day_start_dd, self._realized_dd_today)
             ds.min_equity = min(ds.min_equity, self._min_eq_today)
-        self.session_date = sid
+        self.session_date = sid_ord
         self.realized = 0.0
         self.day_peak = 0.0
         self.day_start_equity = self.equity
@@ -455,23 +466,30 @@ class SwingArmEngine:
         self._max_dd_today = 0.0
         self._realized_dd_today = 0.0
 
+    def _roll_day_risk(self, dt: datetime) -> None:
+        self._roll_day_risk_ord(session_id_ct(dt).toordinal())
+
     def _update_bias(self) -> None:
         p = self.p
-        need = p.bias_slow + p.bias_slope + 1
-        xs = list(self.state.closes)
-        if len(xs) < need:
+        f, sl, k = p.bias_fast, p.bias_slow, p.bias_slope
+        need = sl + k + 1
+        closes = self.state.closes
+        n_closes = len(closes)
+        if n_closes < need:
             self.state.bias = None
             self.state.sma_fast = self.state.sma_slow = None
             return
 
-        def sma(n: int, back: int = 0) -> float:
-            seg = xs[len(xs) - n - back : len(xs) - back]
-            return sum(seg) / n
-
-        f, sl, k = p.bias_fast, p.bias_slow, p.bias_slope
-        self.state.sma_fast, self.state.sma_slow = sma(f), sma(sl)
-        up_f, up_s = self.state.sma_fast > sma(f, k), self.state.sma_slow > sma(sl, k)
-        dn_f, dn_s = self.state.sma_fast < sma(f, k), self.state.sma_slow < sma(sl, k)
+        # Only materialize the tail needed for slow+slope instead of copying all 2000 elements.
+        tail = [closes[i] for i in range(n_closes - need, n_closes)]
+        m = len(tail)
+        sma_f = sum(tail[m - f : m]) / f
+        sma_s = sum(tail[m - sl : m]) / sl
+        sma_f_prev = sum(tail[m - f - k : m - k]) / f
+        sma_s_prev = sum(tail[m - sl - k : m - k]) / sl
+        self.state.sma_fast, self.state.sma_slow = sma_f, sma_s
+        up_f, up_s = sma_f > sma_f_prev, sma_s > sma_s_prev
+        dn_f, dn_s = sma_f < sma_f_prev, sma_s < sma_s_prev
         raw = "UP" if (up_f and up_s) else "DOWN" if (dn_f and dn_s) else "MIXED"
         if self.state.bias is None:
             self.state.bias = raw
@@ -682,50 +700,85 @@ class SwingArmEngine:
         self._update_bias()
 
     def on_tick(self, ts: int, price: float, dt: datetime) -> None:
-        self._roll_day_risk(dt)
         minute = dt.hour * 60 + dt.minute
-        self._mark_equity(price)
+        self._on_tick_fast(
+            ts,
+            price,
+            session_id_ct(dt).toordinal(),
+            window_open_ct(dt),
+            entries_allowed_ct(dt),
+            bool(_NO_TRADE_LUT[minute]),
+        )
 
-        assert self.state.pivots is not None
-        self.state.pivots.check_breakout(price, self.p.pivot_cd)
+    def _on_tick_fast(
+        self,
+        ts: int,
+        price: float,
+        sid_ord: int,
+        win_open: bool,
+        entries_ok: bool,
+        no_trade: bool,
+    ) -> None:
+        if self.session_date != sid_ord:
+            self._roll_day_risk_ord(sid_ord)
 
-        live = self.state.extremes.live_break(price)
-        if live:
+        lots = self.lots
+        if lots:
+            open_pnl = sum((price - lot.entry) * lot.direction * POINT_VALUE for lot in lots)
+        else:
+            open_pnl = 0.0
+        eq = self.equity + open_pnl
+        rel_eq = eq - self.day_start_equity
+        if rel_eq < self._min_eq_today:
+            self._min_eq_today = rel_eq
+        dd = self.day_peak - eq
+        if dd > self._max_dd_today:
+            self._max_dd_today = dd
+        rdd = self.day_start_equity - self.equity
+        if rdd > self._realized_dd_today:
+            self._realized_dd_today = rdd
+
+        pivots = self.state.pivots
+        assert pivots is not None
+        p = self.p
+        pivots.check_breakout(price, p.pivot_cd)
+
+        if self.state.extremes.live_break(price):
             self._on_hl_event()
 
         # Session flatten
-        if self.lots and not window_open_ct(dt):
+        if lots and not win_open:
             self._flatten(price, ts, "flatten_session")
             return
 
-        open_pnl = self._open_pnl(price)
         total = self.realized + open_pnl
-        self.day_peak = max(self.day_peak, total)
+        if total > self.day_peak:
+            self.day_peak = total
 
         # Daily hard / kill
         if not self.halted:
-            if total <= -self.p.daily_kill:
+            if total <= -p.daily_kill:
                 self._flatten(price, ts, "daily_kill")
                 self.halted = True
                 return
-            if total >= self.p.hard_cap:
+            if total >= p.hard_cap:
                 self._flatten(price, ts, "hard_cap")
                 self.halted = True
                 return
-            if total >= self.p.soft_cap:
+            if total >= p.soft_cap:
                 self.soft_capped = True
                 self.park_price = None
 
         # Campaign software stop
-        if self.lots and open_pnl <= -self.p.stop_dollars:
+        if lots and open_pnl <= -p.stop_dollars:
             self._flatten(price, ts, "stop")
             return
 
         # Server stop backup (avg entry)
-        if self.lots and self.p.server_stop > 0:
-            n = len(self.lots)
-            avg = sum(l.entry for l in self.lots) / n
-            stop_dist = self.p.server_stop / (POINT_VALUE * n)
+        if lots and p.server_stop > 0:
+            n = len(lots)
+            avg = sum(l.entry for l in lots) / n
+            stop_dist = p.server_stop / (POINT_VALUE * n)
             if self.direction > 0 and price <= avg - stop_dist:
                 self._flatten(price, ts, "server_stop")
                 return
@@ -734,13 +787,9 @@ class SwingArmEngine:
                 return
 
         # Take-profits (touch)
-        if self.lots:
-            for lot in list(self.lots):
-                hit = (
-                    price >= lot.tp
-                    if lot.direction > 0
-                    else price <= lot.tp
-                )
+        if lots:
+            for lot in list(lots):
+                hit = price >= lot.tp if lot.direction > 0 else price <= lot.tp
                 if hit:
                     self._close_lot(lot, lot.tp, ts, "tp", "tp")
             if not self.lots:
@@ -748,7 +797,7 @@ class SwingArmEngine:
                 # after TP flat, arm is NOT reset (matches live)
                 return
             # optional re-anchor
-            if self.p.reanchor_park and self.park_price is not None:
+            if p.reanchor_park and self.park_price is not None:
                 new_px = self._next_park_price(price)
                 if new_px is not None:
                     self.park_price = new_px
@@ -763,11 +812,11 @@ class SwingArmEngine:
         ):
             d = self.direction
             filled = price <= self.park_price if d > 0 else price >= self.park_price
-            if filled and len(self.lots) < self.p.max_lots:
+            if filled and len(self.lots) < p.max_lots:
                 self._add_park(self.park_price, ts)
 
         # Cancel park if bias flipped against campaign
-        if self.lots and self.p.follow_bias:
+        if self.lots and p.follow_bias:
             need = "UP" if self.direction > 0 else "DOWN"
             if self.state.bias != need:
                 self.park_price = None
@@ -779,12 +828,12 @@ class SwingArmEngine:
             and not self.hl_lock
             and not self.soft_capped
             and not self.halted
-            and not no_trade_active(minute)
-            and entries_allowed_ct(dt)
-            and window_open_ct(dt)
-            and len(self.lots) < self.p.max_lots
+            and not no_trade
+            and entries_ok
+            and win_open
+            and len(self.lots) < p.max_lots
         ):
-            if self.p.follow_bias:
+            if p.follow_bias:
                 need = "UP" if self.direction > 0 else "DOWN"
                 if self.state.bias != need:
                     return
@@ -797,18 +846,16 @@ class SwingArmEngine:
         # Seed new campaign
         if self.lots or self.halted or self.soft_capped:
             return
-        if not window_open_ct(dt) or not entries_allowed_ct(dt):
-            return
-        if no_trade_active(minute):
+        if not win_open or not entries_ok or no_trade:
             return
         if self._hl_blocks_seed() or self._atr_blocks():
             return
         want = self._want_dir()
-        if self.p.follow_bias and want == 0:
+        if p.follow_bias and want == 0:
             return
-        if not self.p.follow_bias:
+        if not p.follow_bias:
             want = 1
-        if self.state.pivots.blocks(want):
+        if pivots.blocks(want):
             return
         if self.state.need_arm and not self._is_armed(want):
             return
@@ -834,39 +881,82 @@ class SwingArmEngine:
         self.cur_day = day
         if day not in self.day_stats:
             self.day_stats[day] = DayStats(day=day)
-        if stamps.size == 0:
+        n = int(stamps.size)
+        if n == 0:
             return
         prices = last_ticks.astype(np.float64) * TICK_SIZE
         bars = build_15s_bars(stamps, prices)
-        # Precompute CT datetimes once (hot path otherwise dominates tick runs)
+        # Vectorized CT calendar decomposition once per session (eliminates millions of
+        # per-tick Timestamp.to_pydatetime() and ZoneInfo allocations).
         import pandas as pd
 
         idx = pd.to_datetime(stamps // 10, unit="us", utc=True).tz_convert(CT)
+        sid_ords = (
+            (idx.tz_localize(None) + pd.Timedelta(hours=7))
+            .to_numpy()
+            .astype("datetime64[D]")
+            .astype(np.int64)
+            + _EPOCH_ORDINAL
+        )
+        minutes = (idx.hour * 60 + idx.minute).to_numpy(dtype=np.int32)
+        wds = idx.dayofweek.to_numpy(dtype=np.int32)
+
+        win_open = ~((minutes >= _FLATTEN_MIN) & (minutes < _REOPEN_MIN))
+        win_open[wds == 5] = False
+        m_sun = wds == 6
+        if np.any(m_sun):
+            win_open[m_sun] = minutes[m_sun] >= _REOPEN_MIN
+        m_fri = wds == 4
+        if np.any(m_fri):
+            win_open[m_fri] = minutes[m_fri] < _FLATTEN_MIN
+        entries_ok = ~((minutes >= _NO_NEW_ENTRY_MIN) & (minutes < _REOPEN_MIN))
+        no_trade = _NO_TRADE_LUT[minutes]
+
+        # Convert to Python lists once so the inner loop avoids NumPy scalar boxing overhead.
+        stamps_l = stamps.tolist()
+        prices_l = prices.tolist()
+        sid_l = sid_ords.tolist()
+        win_l = win_open.tolist()
+        ent_l = entries_ok.tolist()
+        nt_l = no_trade.tolist()
+
+        # Precompute bar close datetimes once (~5k bars vs millions of ticks).
+        n_bars = len(bars)
+        bar_dts = (
+            pd.to_datetime(
+                np.fromiter((b.t_end_100ns - 1 for b in bars), dtype=np.int64, count=n_bars) // 10,
+                unit="us",
+                utc=True,
+            )
+            .tz_convert(CT)
+            .to_pydatetime()
+            if n_bars
+            else ()
+        )
+
         bar_i = 0
-        n = int(stamps.size)
         dense = False
         if tick_exact and n > 1000:
-            span_s = max(1.0, (int(stamps[-1]) - int(stamps[0])) / 10_000_000.0)
+            span_s = max(1.0, (stamps_l[-1] - stamps_l[0]) / 10_000_000.0)
             dense = (n / span_s) > 3.0
         last_flat_sec = -1
+        on_bar_close = self.on_bar_close
+        on_tick_fast = self._on_tick_fast
         for i in range(n):
-            ts = int(stamps[i])
-            while bar_i < len(bars) and bars[bar_i].t_end_100ns <= ts:
-                dt_bar = ts_to_ct(bars[bar_i].t_end_100ns - 1)
-                self.on_bar_close(bars[bar_i], dt_bar)
+            ts = stamps_l[i]
+            while bar_i < n_bars and bars[bar_i].t_end_100ns <= ts:
+                on_bar_close(bars[bar_i], bar_dts[bar_i])
                 bar_i += 1
             if dense and not self.lots:
                 sec = ts // 10_000_000
-                if i + 1 < n and int(stamps[i + 1]) // 10_000_000 == sec:
+                if i + 1 < n and stamps_l[i + 1] // 10_000_000 == sec:
                     continue
                 if sec == last_flat_sec:
                     continue
                 last_flat_sec = sec
-            dt = idx[i].to_pydatetime()
-            self.on_tick(ts, float(prices[i]), dt)
-        while bar_i < len(bars):
-            dt_bar = ts_to_ct(bars[bar_i].t_end_100ns - 1)
-            self.on_bar_close(bars[bar_i], dt_bar)
+            on_tick_fast(ts, prices_l[i], sid_l[i], win_l[i], ent_l[i], nt_l[i])
+        while bar_i < n_bars:
+            on_bar_close(bars[bar_i], bar_dts[bar_i])
             bar_i += 1
         ds = self._ds()
         ds.max_intraday_dd = max(ds.max_intraday_dd, self._max_dd_today)

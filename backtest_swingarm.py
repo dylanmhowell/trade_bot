@@ -9,8 +9,10 @@ Examples:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import csv
 import json
+import os
 from pathlib import Path
 from typing import Iterable, List, Optional
 
@@ -137,6 +139,16 @@ def write_outputs(out_dir: Path, engine: SwingArmEngine, summary: dict) -> None:
             w.writerow({k: getattr(row, k) for k in fields})
 
 
+def _run_job_worker(task: tuple[str, str, Optional[int], str]) -> dict:
+    sessions_str, profile, limit, out_str = task
+    sessions_dir = Path(sessions_str)
+    out_root = Path(out_str)
+    params = PROFILES[profile]
+    engine, summary = run_dataset(sessions_dir, params, profile=profile, limit=limit)
+    write_outputs(out_root / profile / sessions_dir.name, engine, summary)
+    return summary
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Backtest SwingArm Grid on MNQ sessions")
     ap.add_argument(
@@ -155,6 +167,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     ap.add_argument("--all-default", action="store_true", help="run default 1s+tick dataset list")
     ap.add_argument("--limit", type=int, default=None, help="max sessions per dataset")
+    ap.add_argument(
+        "--jobs",
+        "-j",
+        type=int,
+        default=0,
+        help="parallel worker processes across dataset/profile runs (0 = auto)",
+    )
     ap.add_argument("--out", type=Path, default=Path("output/swingarm_bt"))
     args = ap.parse_args(argv)
 
@@ -167,12 +186,32 @@ def main(argv: Optional[List[str]] = None) -> int:
         raise SystemExit("pass --sessions DIR and/or --all-default")
 
     profiles = args.profile or list(PROFILES.keys())
-    index = []
+    jobs_spec: List[tuple[Path, str]] = []
     for sessions_dir in datasets:
         if not sessions_dir.exists():
             print(f"SKIP missing {sessions_dir}", flush=True)
             continue
         for profile in profiles:
+            jobs_spec.append((sessions_dir, profile))
+
+    index = []
+    workers = args.jobs if args.jobs > 0 else min(len(jobs_spec), max(1, (os.cpu_count() or 1) // 2))
+    if workers > 1 and len(jobs_spec) > 1:
+        print(f"Running {len(jobs_spec)} backtest jobs across {workers} workers...", flush=True)
+        tasks = [(str(d), prof, args.limit, str(args.out)) for d, prof in jobs_spec]
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for summary in pool.map(_run_job_worker, tasks):
+                index.append(summary)
+                print(
+                    f"[{summary['profile']} @ {summary['dataset']}] "
+                    f"net=${summary['net_dollars']:,.2f}  campaigns={summary['campaigns']}  "
+                    f"WR={summary['win_rate']:.1%}  PF={summary['profit_factor']}  "
+                    f"dayDD=${summary['max_day_start_dd']}  xfa={summary['xfa_eval_d1']} "
+                    f"pass={summary['xfa_pass_rate']}",
+                    flush=True,
+                )
+    else:
+        for sessions_dir, profile in jobs_spec:
             params = PROFILES[profile]
             print(f"\n=== {profile} @ {sessions_dir.name} ===", flush=True)
             engine, summary = run_dataset(
