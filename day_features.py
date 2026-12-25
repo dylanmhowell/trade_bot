@@ -126,29 +126,43 @@ def _aggregate_ohlc_bars(
     bar_minutes: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Floor RTH minutes into bar_minutes buckets; return high/low/close arrays."""
-    floored = (minute_of_day // bar_minutes) * bar_minutes
-    order: list[int] = []
-    buckets: dict[int, list[float]] = {}
-    for key, h, l, c in zip(
-        floored.tolist(), high.tolist(), low.tolist(), close.tolist()
-    ):
-        key = int(key)
-        if key not in buckets:
-            buckets[key] = [float(h), float(l), float(c)]
-            order.append(key)
-            continue
-        cur = buckets[key]
-        if h > cur[0]:
-            cur[0] = float(h)
-        if l < cur[1]:
-            cur[1] = float(l)
-        cur[2] = float(c)
-    if not order:
+    if minute_of_day.size == 0:
         empty = np.zeros(0, dtype=np.float64)
         return empty, empty, empty
-    highs = np.asarray([buckets[k][0] for k in order], dtype=np.float64)
-    lows = np.asarray([buckets[k][1] for k in order], dtype=np.float64)
-    closes = np.asarray([buckets[k][2] for k in order], dtype=np.float64)
+
+    floored = (minute_of_day // bar_minutes) * bar_minutes
+    h_arr = np.asarray(high, dtype=np.float64)
+    l_arr = np.asarray(low, dtype=np.float64)
+    c_arr = np.asarray(close, dtype=np.float64)
+
+    # Fast vectorized path for chronological (non-decreasing) minute streams.
+    if floored.size == 1 or bool(np.all(floored[1:] >= floored[:-1])):
+        changes = np.flatnonzero(floored[1:] != floored[:-1]) + 1
+        starts = np.empty(changes.size + 1, dtype=np.int64)
+        starts[0] = 0
+        starts[1:] = changes
+        ends = np.empty(starts.size, dtype=np.int64)
+        ends[:-1] = starts[1:] - 1
+        ends[-1] = floored.size - 1
+        return (
+            np.maximum.reduceat(h_arr, starts),
+            np.minimum.reduceat(l_arr, starts),
+            c_arr[ends].copy(),
+        )
+
+    # Non-monotonic fallback preserving first-seen bucket order.
+    uniq, first_idx, inv = np.unique(floored, return_index=True, return_inverse=True)
+    order = np.argsort(first_idx)
+    rank_of_uniq = np.empty_like(order)
+    rank_of_uniq[order] = np.arange(uniq.size)
+    group_ids = rank_of_uniq[inv]
+    n_groups = uniq.size
+    highs = np.full(n_groups, -np.inf, dtype=np.float64)
+    lows = np.full(n_groups, np.inf, dtype=np.float64)
+    closes = np.empty(n_groups, dtype=np.float64)
+    np.maximum.at(highs, group_ids, h_arr)
+    np.minimum.at(lows, group_ids, l_arr)
+    closes[group_ids] = c_arr
     return highs, lows, closes
 
 
@@ -242,7 +256,41 @@ def features_from_rth_arrays(
 
 
 def _eastern_minute_and_day(ts_100ns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorized UTC 100ns → Eastern calendar day ordinal + minute-of-day."""
+    """Vectorized UTC 100ns → Eastern calendar day YYYYMMDD + minute-of-day."""
+    if ts_100ns.size == 0:
+        empty = np.zeros(0, dtype=np.int32)
+        return empty, empty
+
+    sec = (ts_100ns // 10_000_000).astype(np.int64)
+    lo_s = int(sec[0])
+    hi_s = int(sec[-1])
+    if lo_s > hi_s:
+        lo_s = int(np.min(sec))
+        hi_s = int(np.max(sec))
+    off0 = datetime.fromtimestamp(lo_s, UTC).astimezone(EASTERN).utcoffset()
+    off1 = datetime.fromtimestamp(hi_s, UTC).astimezone(EASTERN).utcoffset()
+
+    if off0 is not None and off0 == off1 and (hi_s - lo_s) < 30 * 86_400:
+        local_sec = sec + int(off0.total_seconds())
+        minutes = ((local_sec % 86_400) // 60).astype(np.int32)
+        day_ord = local_sec // 86_400
+        d_min = int(np.min(day_ord))
+        d_max = int(np.max(day_ord))
+        if d_min == d_max:
+            dt_d = date.fromordinal(d_min + 719163)
+            days = np.full(
+                sec.size,
+                dt_d.year * 10_000 + dt_d.month * 100 + dt_d.day,
+                dtype=np.int32,
+            )
+        else:
+            lut = np.empty(d_max - d_min + 1, dtype=np.int32)
+            for k in range(lut.size):
+                dt_d = date.fromordinal(d_min + k + 719163)
+                lut[k] = dt_d.year * 10_000 + dt_d.month * 100 + dt_d.day
+            days = lut[day_ord - d_min]
+        return days, minutes
+
     import pandas as pd
 
     # 100ns → microseconds for pandas
