@@ -35,8 +35,9 @@ def run_dataset(
     *,
     profile: str,
     limit: Optional[int] = None,
+    use_numba: bool = True,
 ) -> tuple[SwingArmEngine, dict]:
-    engine = SwingArmEngine(params)
+    engine = SwingArmEngine(params, use_numba=use_numba)
     n = 0
     last_price = None
     last_ts = 0
@@ -56,6 +57,17 @@ def run_dataset(
     summary = summarize_run(engine, profile=profile, dataset=sessions_dir.name)
     summary["sessions_run"] = n
     return engine, summary
+
+
+def _run_job_worker(job: tuple[Path, str, Path, Optional[int], bool]) -> dict:
+    sessions_dir, profile, out_root, limit, use_numba = job
+    params = PROFILES[profile]
+    engine, summary = run_dataset(
+        sessions_dir, params, profile=profile, limit=limit, use_numba=use_numba
+    )
+    out_dir = out_root / profile / sessions_dir.name
+    write_outputs(out_dir, engine, summary)
+    return summary
 
 
 def write_outputs(out_dir: Path, engine: SwingArmEngine, summary: dict) -> None:
@@ -139,16 +151,6 @@ def write_outputs(out_dir: Path, engine: SwingArmEngine, summary: dict) -> None:
             w.writerow({k: getattr(row, k) for k in fields})
 
 
-def _run_job_worker(task: tuple[str, str, Optional[int], str]) -> dict:
-    sessions_str, profile, limit, out_str = task
-    sessions_dir = Path(sessions_str)
-    out_root = Path(out_str)
-    params = PROFILES[profile]
-    engine, summary = run_dataset(sessions_dir, params, profile=profile, limit=limit)
-    write_outputs(out_root / profile / sessions_dir.name, engine, summary)
-    return summary
-
-
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Backtest SwingArm Grid on MNQ sessions")
     ap.add_argument(
@@ -167,14 +169,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     ap.add_argument("--all-default", action="store_true", help="run default 1s+tick dataset list")
     ap.add_argument("--limit", type=int, default=None, help="max sessions per dataset")
-    ap.add_argument(
+    parallel = ap.add_mutually_exclusive_group()
+    parallel.add_argument(
         "--jobs",
         "-j",
         type=int,
-        default=0,
-        help="parallel worker processes across dataset/profile runs (0 = auto)",
+        default=None,
+        help="parallel worker processes across dataset/profile runs (0 = auto; default: auto)",
     )
     ap.add_argument("--out", type=Path, default=Path("output/swingarm_bt"))
+    parallel.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="parallel worker processes across (dataset, profile) jobs (1 = serial; default: auto)",
+    )
+    ap.add_argument(
+        "--no-numba",
+        action="store_true",
+        help="disable Numba JIT acceleration and use the pure-Python reference loop",
+    )
     args = ap.parse_args(argv)
 
     datasets: List[Path] = []
@@ -186,24 +200,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         raise SystemExit("pass --sessions DIR and/or --all-default")
 
     profiles = args.profile or list(PROFILES.keys())
-    jobs_spec: List[tuple[Path, str]] = []
+    use_numba = not args.no_numba
+    jobs: List[tuple[Path, str, Path, Optional[int], bool]] = []
     for sessions_dir in datasets:
         if not sessions_dir.exists():
             print(f"SKIP missing {sessions_dir}", flush=True)
             continue
         for profile in profiles:
-            jobs_spec.append((sessions_dir, profile))
+            jobs.append((sessions_dir, profile, args.out, args.limit, use_numba))
 
     index = []
-    workers = args.jobs if args.jobs > 0 else min(len(jobs_spec), max(1, (os.cpu_count() or 1) // 2))
-    if workers > 1 and len(jobs_spec) > 1:
-        print(f"Running {len(jobs_spec)} backtest jobs across {workers} workers...", flush=True)
-        tasks = [(str(d), prof, args.limit, str(args.out)) for d, prof in jobs_spec]
+    if args.workers is not None:
+        workers = max(1, min(int(args.workers), len(jobs) or 1))
+    elif args.jobs is not None and args.jobs > 0:
+        workers = args.jobs
+    else:
+        workers = min(len(jobs), max(1, (os.cpu_count() or 1) // 2))
+    if workers > 1 and len(jobs) > 1:
+        print(f"Running {len(jobs)} backtest jobs across {workers} workers...", flush=True)
         with ProcessPoolExecutor(max_workers=workers) as pool:
-            for summary in pool.map(_run_job_worker, tasks):
+            for summary in pool.map(_run_job_worker, jobs):
                 index.append(summary)
                 print(
-                    f"[{summary['profile']} @ {summary['dataset']}] "
+                    f"=== {summary['profile']} @ {summary['dataset']} === "
                     f"net=${summary['net_dollars']:,.2f}  campaigns={summary['campaigns']}  "
                     f"WR={summary['win_rate']:.1%}  PF={summary['profit_factor']}  "
                     f"dayDD=${summary['max_day_start_dd']}  xfa={summary['xfa_eval_d1']} "
@@ -211,13 +230,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     flush=True,
                 )
     else:
-        for sessions_dir, profile in jobs_spec:
+        for sessions_dir, profile, out_root, limit, nb in jobs:
             params = PROFILES[profile]
             print(f"\n=== {profile} @ {sessions_dir.name} ===", flush=True)
             engine, summary = run_dataset(
-                sessions_dir, params, profile=profile, limit=args.limit
+                sessions_dir, params, profile=profile, limit=limit, use_numba=nb
             )
-            out_dir = args.out / profile / sessions_dir.name
+            out_dir = out_root / profile / sessions_dir.name
             write_outputs(out_dir, engine, summary)
             index.append(summary)
             print(

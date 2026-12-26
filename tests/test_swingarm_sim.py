@@ -239,5 +239,30 @@ class ProfileSmokeTests(unittest.TestCase):
             self.assertTrue(any(c.end_reason in ("tp_flat", "tp") or c.n_tp > 0 for c in eng.campaigns))
 
 
+class NumbaParityTests(unittest.TestCase):
+    def test_numba_matches_python_reference(self):
+        p = PROFILES["live_dash"]
+        # Synthetic multi-session series covering seeds, parks, TPs, stops, bias shifts, and day roll
+        rng = np.random.default_rng(42)
+        py_eng = SwingArmEngine(p, use_numba=False)
+        nb_eng = SwingArmEngine(p, use_numba=True)
+        px = 20000.0
+        for day in ("2026-06-16", "2026-06-17"):
+            steps = rng.choice([-2, -1, 0, 1, 2], size=1200) * 0.25
+            prices = px + np.cumsum(steps)
+            px = float(prices[-1])
+            stamps, lasts = _series(day, 10, 15, prices.tolist(), step_s=5)
+            py_eng.feed_session(day, stamps, lasts)
+            nb_eng.feed_session(day, stamps, lasts)
+        py_eng.finalize(px, int(stamps[-1]))
+        nb_eng.finalize(px, int(stamps[-1]))
+
+        self.assertEqual(len(nb_eng.fills), len(py_eng.fills))
+        self.assertEqual(nb_eng.fills, py_eng.fills)
+        self.assertEqual(nb_eng.campaigns, py_eng.campaigns)
+        self.assertEqual(nb_eng.day_stats, py_eng.day_stats)
+        self.assertAlmostEqual(nb_eng.equity, py_eng.equity, places=9)
+
+
 if __name__ == "__main__":
     unittest.main()
