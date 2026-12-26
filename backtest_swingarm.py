@@ -12,6 +12,7 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor
 import csv
 import json
+import os
 from pathlib import Path
 from typing import Iterable, List, Optional
 
@@ -168,12 +169,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     ap.add_argument("--all-default", action="store_true", help="run default 1s+tick dataset list")
     ap.add_argument("--limit", type=int, default=None, help="max sessions per dataset")
+    parallel = ap.add_mutually_exclusive_group()
+    parallel.add_argument(
+        "--jobs",
+        "-j",
+        type=int,
+        default=None,
+        help="parallel worker processes across dataset/profile runs (0 = auto; default: auto)",
+    )
     ap.add_argument("--out", type=Path, default=Path("output/swingarm_bt"))
-    ap.add_argument(
+    parallel.add_argument(
         "--workers",
         type=int,
-        default=1,
-        help="parallel worker processes across (dataset, profile) jobs (default: 1)",
+        default=None,
+        help="parallel worker processes across (dataset, profile) jobs (1 = serial; default: auto)",
     )
     ap.add_argument(
         "--no-numba",
@@ -201,8 +210,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             jobs.append((sessions_dir, profile, args.out, args.limit, use_numba))
 
     index = []
-    workers = max(1, min(int(args.workers), len(jobs) or 1))
+    if args.workers is not None:
+        workers = max(1, min(int(args.workers), len(jobs) or 1))
+    elif args.jobs is not None and args.jobs > 0:
+        workers = args.jobs
+    else:
+        workers = min(len(jobs), max(1, (os.cpu_count() or 1) // 2))
     if workers > 1 and len(jobs) > 1:
+        print(f"Running {len(jobs)} backtest jobs across {workers} workers...", flush=True)
         with ProcessPoolExecutor(max_workers=workers) as pool:
             for summary in pool.map(_run_job_worker, jobs):
                 index.append(summary)

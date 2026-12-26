@@ -479,8 +479,38 @@ def price_text(ticks):
     return f"{ticks / 4:.2f}"
 
 
+_EPOCH_ORDINAL = 719163  # date(1970, 1, 1).toordinal()
+_NS_PER_DAY = 86_400_000_000_000
+_RTH_START_MIN = 9 * 60 + 30
+_RTH_END_MIN = 16 * 60
+
+
 def eastern_day_id(stamp):
     return from_100ns(stamp).astimezone(EASTERN).date().toordinal()
+
+
+def _eastern_stamp_fields(stamps):
+    """Vectorized UTC 100ns -> (day_ordinals int64, minute_of_day int32, rth_mask bool)."""
+    import pandas as pd
+
+    n = len(stamps)
+    if n == 0:
+        return (
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int32),
+            np.empty(0, dtype=np.bool_),
+        )
+    idx = pd.to_datetime(stamps // 10, unit="us", utc=True).tz_convert(EASTERN)
+    day_ids = (
+        idx.tz_localize(None)
+        .to_numpy()
+        .astype("datetime64[D]")
+        .astype(np.int64)
+        + _EPOCH_ORDINAL
+    )
+    minutes = (idx.hour * 60 + idx.minute).to_numpy(dtype=np.int32)
+    rth_mask = (minutes >= _RTH_START_MIN) & (minutes < _RTH_END_MIN)
+    return np.ascontiguousarray(day_ids, dtype=np.int64), minutes, rth_mask
 
 
 @njit(cache=True)
@@ -529,7 +559,9 @@ def _vwap_entry_ok_core(prices, sizes, stamps, rth_mask, sigma, persist_ns):
     return ok
 
 
-def session_vwap_entry_ok(prices, sizes, stamps, sigma=2.0, persist_secs=0):
+def session_vwap_entry_ok(
+    prices, sizes, stamps, sigma=2.0, persist_secs=0, *, rth_mask=None
+):
     """Allow-entry mask from developing RTH session VWAP ± sigma*stdev.
 
     Returns int8 array: 1 = may enter, 0 = block (price treated as impulsive /
@@ -541,25 +573,33 @@ def session_vwap_entry_ok(prices, sizes, stamps, sigma=2.0, persist_secs=0):
     if n == 0 or sigma <= 0:
         return np.ones(n, dtype=np.int8)
 
-    # Build RTH mask once (Eastern wall clock).
-    rth_mask = np.zeros(n, dtype=np.int8)
-    for i, stamp in enumerate(stamps):
-        t = from_100ns(int(stamp)).astimezone(EASTERN).time()
-        if RTH_START <= t < RTH_END:
-            rth_mask[i] = 1
+    if rth_mask is None:
+        _, _, rth_bool = _eastern_stamp_fields(stamps)
+    else:
+        rth_bool = rth_mask
+    rth_i8 = np.ascontiguousarray(rth_bool, dtype=np.int8)
 
     persist_ns = int(persist_secs) * 10_000_000
     return _vwap_entry_ok_core(
         np.ascontiguousarray(prices, dtype=np.int32),
         np.ascontiguousarray(sizes, dtype=np.int64),
         np.ascontiguousarray(stamps, dtype=np.int64),
-        rth_mask,
+        rth_i8,
         float(sigma),
         np.int64(persist_ns),
     )
 
 
-def atr_15m_ticks(prices, stamps, length=ATR_LEN, bar_minutes=ATR_BAR_MINUTES):
+def atr_15m_ticks(
+    prices,
+    stamps,
+    length=ATR_LEN,
+    bar_minutes=ATR_BAR_MINUTES,
+    *,
+    day_ids=None,
+    minutes=None,
+    rth_mask=None,
+):
     """Wilder ATR(length) on completed Eastern bar_minutes bars, forward-filled.
 
     Returns int32 ticks (quarter-points). 0 until `length` bars have closed.
@@ -570,82 +610,100 @@ def atr_15m_ticks(prices, stamps, length=ATR_LEN, bar_minutes=ATR_BAR_MINUTES):
     if n == 0:
         return out
 
-    # bucket_id -> [high, low, close] in ticks; build in time order
-    buckets = {}
-    order = []
-    bar_ns = bar_minutes * 60 * 10_000_000
-    for i in range(n):
-        et = from_100ns(int(stamps[i])).astimezone(EASTERN)
-        t = et.time()
-        if t < RTH_START or t >= RTH_END:
-            continue
-        # Floor to bar_minutes within the Eastern local day.
-        minute_of_day = et.hour * 60 + et.minute
-        floored = (minute_of_day // bar_minutes) * bar_minutes
-        # Unique key: ordinal day + floored minute
-        key = et.toordinal() * 10_000 + floored
-        px = int(prices[i])
-        if key not in buckets:
-            buckets[key] = [px, px, px]
-            order.append(key)
-        else:
-            h, l, _ = buckets[key]
-            if px > h:
-                h = px
-            if px < l:
-                l = px
-            buckets[key] = [h, l, px]
+    if day_ids is None or minutes is None or rth_mask is None:
+        day_ids, minutes, rth_mask = _eastern_stamp_fields(stamps)
 
-    if not order:
+    rth_idx = np.flatnonzero(rth_mask)
+    if rth_idx.size == 0:
         return out
 
+    rth_days = day_ids[rth_idx]
+    rth_floored = (minutes[rth_idx] // bar_minutes) * bar_minutes
+    keys = rth_days * 10_000 + rth_floored
+    rth_px = prices[rth_idx]
+
+    # Contiguous run-length grouping preserves exact time-order OHLC when monotonic;
+    # fall back to dict only if keys are non-monotonic.
+    change = np.empty(keys.size, dtype=np.bool_)
+    change[0] = True
+    if keys.size > 1:
+        change[1:] = keys[1:] != keys[:-1]
+    starts = np.flatnonzero(change)
+    run_keys = keys[starts]
+
+    if run_keys.size == np.unique(run_keys).size:
+        ends = np.empty_like(starts)
+        ends[:-1] = starts[1:]
+        ends[-1] = keys.size
+        order = run_keys.tolist()
+        bar_h = np.maximum.reduceat(rth_px, starts).tolist()
+        bar_l = np.minimum.reduceat(rth_px, starts).tolist()
+        bar_c = rth_px[ends - 1].tolist()
+    else:
+        buckets = {}
+        order = []
+        for k, px in zip(keys.tolist(), rth_px.tolist()):
+            if k not in buckets:
+                buckets[k] = [px, px, px]
+                order.append(k)
+            else:
+                cur = buckets[k]
+                if px > cur[0]:
+                    cur[0] = px
+                if px < cur[1]:
+                    cur[1] = px
+                cur[2] = px
+        bar_h = [buckets[k][0] for k in order]
+        bar_l = [buckets[k][1] for k in order]
+        bar_c = [buckets[k][2] for k in order]
+
     # Wilder ATR on completed bars
-    atr_by_key = {}
+    bar_ns = bar_minutes * 60 * 10_000_000
+    bar_end_ts = np.empty(len(order), dtype=np.int64)
+    bar_atr_vals = np.empty(len(order), dtype=np.int32)
     prev_close = None
     atr = None
     trs = []
-    for key in order:
-        h, l, c = buckets[key]
+    for idx_b, (key, h, l, c) in enumerate(zip(order, bar_h, bar_l, bar_c)):
         if prev_close is None:
             tr = h - l
         else:
             tr = max(h - l, abs(h - prev_close), abs(l - prev_close))
         trs.append(tr)
         if len(trs) < length:
-            atr_by_key[key] = 0
+            atr_val = 0
         elif len(trs) == length:
             atr = sum(trs) / float(length)
-            atr_by_key[key] = int(round(atr))
+            atr_val = int(round(atr))
         else:
             atr = (atr * (length - 1) + tr) / float(length)
-            atr_by_key[key] = int(round(atr))
+            atr_val = int(round(atr))
         prev_close = c
 
-    # Map each tick to ATR of the last *completed* bar (not the forming one).
-    bar_ends = []
-    for key in order:
         day_ord, floored = divmod(key, 10_000)
         d = datetime.fromordinal(day_ord).date()
         hh, mm = divmod(floored, 60)
         start = timestamp_100ns(
             datetime.combine(d, clock(hh, mm), tzinfo=EASTERN)
         )
-        bar_ends.append((start + bar_ns, atr_by_key[key]))
+        bar_end_ts[idx_b] = start + bar_ns
+        bar_atr_vals[idx_b] = atr_val
 
-    last_atr = 0
-    j = 0
-    for i in range(n):
-        stamp = int(stamps[i])
-        while j < len(bar_ends) and stamp >= bar_ends[j][0]:
-            last_atr = bar_ends[j][1]
-            j += 1
-        out[i] = last_atr
+    # Vectorized step lookup: map each tick to ATR of the last completed bar.
+    pos = np.searchsorted(bar_end_ts, stamps, side="right") - 1
+    valid = pos >= 0
+    out[valid] = bar_atr_vals[pos[valid]]
     return out
 
 
-def session_mean_atr_ticks(prices, stamps):
+def session_mean_atr_ticks(
+    prices, stamps, *, atr=None, day_ids=None, minutes=None, rth_mask=None
+):
     """Mean warm RTH ATR(14,15m) for a session, in ticks. 0 if not warm."""
-    atr = atr_15m_ticks(prices, stamps)
+    if atr is None:
+        atr = atr_15m_ticks(
+            prices, stamps, day_ids=day_ids, minutes=minutes, rth_mask=rth_mask
+        )
     warm = atr[atr > 0]
     if len(warm) == 0:
         return 0
@@ -653,21 +711,16 @@ def session_mean_atr_ticks(prices, stamps):
 
 
 # ---------------------------------------------------------- profile building
-def rth_profile_for_session(prices, sizes, stamps, base=None, size=None):
+def rth_profile_for_session(
+    prices, sizes, stamps, base=None, size=None, *, rth_mask=None
+):
     """Build a developing profile from 09:30-16:00 Eastern ticks."""
     if base is None:
         base = BASE
     if size is None:
         size = SIZE
-    eastern_times = [
-        from_100ns(stamp).astimezone(EASTERN).time()
-        for stamp in stamps
-    ]
-    rth_mask = np.fromiter(
-        (RTH_START <= current < RTH_END for current in eastern_times),
-        dtype=np.bool_,
-        count=len(eastern_times),
-    )
+    if rth_mask is None:
+        _, _, rth_mask = _eastern_stamp_fields(stamps)
     rth_indices = np.flatnonzero(rth_mask)
 
     if len(rth_indices) == 0:
@@ -680,32 +733,17 @@ def rth_profile_for_session(prices, sizes, stamps, base=None, size=None):
         rth_prices, rth_sizes, int(base), int(size)
     )
 
-    full_poc = np.empty(len(prices), dtype=np.int32)
-    full_vah = np.empty(len(prices), dtype=np.int32)
-    full_val = np.empty(len(prices), dtype=np.int32)
-
-    first_poc = rth_poc[0]
-    first_vah = rth_vah[0]
-    first_val = rth_val[0]
-
-    full_poc[:] = first_poc
-    full_vah[:] = first_vah
-    full_val[:] = first_val
-
-    full_poc[rth_indices] = rth_poc
-    full_vah[rth_indices] = rth_vah
-    full_val[rth_indices] = rth_val
+    full_poc = np.full(len(prices), rth_poc[0], dtype=np.int32)
+    full_vah = np.full(len(prices), rth_vah[0], dtype=np.int32)
+    full_val = np.full(len(prices), rth_val[0], dtype=np.int32)
 
     rth_lookup = np.full(len(prices), -1, dtype=np.int64)
     rth_lookup[rth_indices] = np.arange(len(rth_indices), dtype=np.int64)
-    last = -1
-    for i in range(len(prices)):
-        if rth_lookup[i] >= 0:
-            last = rth_lookup[i]
-        elif last >= 0:
-            full_poc[i] = rth_poc[last]
-            full_vah[i] = rth_vah[last]
-            full_val[i] = rth_val[last]
+    carried = np.maximum.accumulate(rth_lookup)
+    valid = carried >= 0
+    full_poc[valid] = rth_poc[carried[valid]]
+    full_vah[valid] = rth_vah[carried[valid]]
+    full_val[valid] = rth_val[carried[valid]]
 
     return (
         np.ascontiguousarray(full_poc),
@@ -1481,9 +1519,7 @@ def main():
             )
         stamps = np.ascontiguousarray(data["ts_100ns"], dtype=np.int64)
         sizes = np.ascontiguousarray(data["volume"], dtype=np.int64)
-        day_ids = np.fromiter(
-            (eastern_day_id(x) for x in stamps),
-            dtype=np.int64, count=len(stamps))
+        day_ids, minutes, rth_mask = _eastern_stamp_fields(stamps)
 
         date = datetime.fromisoformat(day).date()
         ee = timestamp_100ns(datetime.combine(date, ENTRY_END, tzinfo=EASTERN))
@@ -1491,7 +1527,7 @@ def main():
 
         try:
             poc, vah, val = rth_profile_for_session(
-                prices, sizes, stamps, base=base, size=size
+                prices, sizes, stamps, base=base, size=size, rth_mask=rth_mask
             )
         except ValueError as exc:
             print(f"[{si}/{len(sel)}] {day}  skip ({exc})", flush=True)
@@ -1501,14 +1537,16 @@ def main():
             v.atr_mult > 0 and int(getattr(v, "atr_lookback_days", 0) or 0) <= 0
             for v in variants
         )
-        day_atr = session_mean_atr_ticks(prices, stamps) if (
-            need_lookback or need_intraday_atr
-        ) else 0
-        atr_intraday = (
-            atr_15m_ticks(prices, stamps)
-            if need_intraday_atr
-            else np.zeros(len(prices), dtype=np.int32)
-        )
+        if need_lookback or need_intraday_atr:
+            atr_intraday = atr_15m_ticks(
+                prices, stamps, day_ids=day_ids, minutes=minutes, rth_mask=rth_mask
+            )
+            day_atr = session_mean_atr_ticks(prices, stamps, atr=atr_intraday)
+            if not need_intraday_atr:
+                atr_intraday = np.zeros(len(prices), dtype=np.int32)
+        else:
+            day_atr = 0
+            atr_intraday = np.zeros(len(prices), dtype=np.int32)
 
         # Cache VWAP masks by (sigma, persist) so variants share work.
         vwap_cache = {}
@@ -1521,7 +1559,7 @@ def main():
                 if key not in vwap_cache:
                     vwap_cache[key] = session_vwap_entry_ok(
                         prices, sizes, stamps,
-                        sigma=key[0], persist_secs=key[1],
+                        sigma=key[0], persist_secs=key[1], rth_mask=rth_mask,
                     )
                 entry_ok = vwap_cache[key].copy()
             else:

@@ -135,12 +135,17 @@ def _aggregate_ohlc_bars(
     l_arr = np.asarray(low, dtype=np.float64)
     c_arr = np.asarray(close, dtype=np.float64)
 
-    # Fast vectorized path for chronological (non-decreasing) minute streams.
-    if floored.size == 1 or bool(np.all(floored[1:] >= floored[:-1])):
-        changes = np.flatnonzero(floored[1:] != floored[:-1]) + 1
-        starts = np.empty(changes.size + 1, dtype=np.int64)
-        starts[0] = 0
-        starts[1:] = changes
+    changes = np.flatnonzero(floored[1:] != floored[:-1]) + 1
+    starts = np.empty(changes.size + 1, dtype=np.int64)
+    starts[0] = 0
+    starts[1:] = changes
+
+    # Fast vectorized path when each bucket occurs in one contiguous run.
+    if (
+        floored.size == 1
+        or bool(np.all(floored[1:] >= floored[:-1]))
+        or np.unique(floored[starts]).size == starts.size
+    ):
         ends = np.empty(starts.size, dtype=np.int64)
         ends[:-1] = starts[1:] - 1
         ends[-1] = floored.size - 1

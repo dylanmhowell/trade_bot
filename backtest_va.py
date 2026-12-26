@@ -57,26 +57,43 @@ def price_text(ticks):
     return f"{ticks / 4:.2f}"
 
 
+_EPOCH_ORDINAL = 719163  # date(1970, 1, 1).toordinal()
+_NS_PER_DAY = 86_400_000_000_000
+_RTH_START_MIN = 9 * 60 + 30
+_RTH_END_MIN = 16 * 60
+
+
 def eastern_day_id(stamp):
     return from_100ns(stamp).astimezone(EASTERN).date().toordinal()
 
 
-def rth_profile_for_session(prices, sizes, stamps):
+def _eastern_stamp_fields(stamps):
+    import pandas as pd
+
+    if len(stamps) == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.bool_)
+    idx = pd.to_datetime(stamps // 10, unit="us", utc=True).tz_convert(EASTERN)
+    day_ids = (
+        idx.tz_localize(None)
+        .to_numpy()
+        .astype("datetime64[D]")
+        .astype(np.int64)
+        + _EPOCH_ORDINAL
+    )
+    minutes = (idx.hour * 60 + idx.minute).to_numpy(dtype=np.int32)
+    rth_mask = (minutes >= _RTH_START_MIN) & (minutes < _RTH_END_MIN)
+    return np.ascontiguousarray(day_ids, dtype=np.int64), rth_mask
+
+
+def rth_profile_for_session(prices, sizes, stamps, *, rth_mask=None):
     """Build a developing profile from 09:30–16:00 Eastern ticks.
 
     Returns full-length arrays. Before the RTH open, profile values are
     initialized from the first RTH profile state; those values are not used
     for entries because entries are restricted to 10:15–15:00.
     """
-    eastern_times = [
-        from_100ns(stamp).astimezone(EASTERN).time()
-        for stamp in stamps
-    ]
-    rth_mask = np.fromiter(
-        (RTH_START <= current < RTH_END for current in eastern_times),
-        dtype=np.bool_,
-        count=len(eastern_times),
-    )
+    if rth_mask is None:
+        _, rth_mask = _eastern_stamp_fields(stamps)
     rth_indices = np.flatnonzero(rth_mask)
 
     if len(rth_indices) == 0:
@@ -89,33 +106,17 @@ def rth_profile_for_session(prices, sizes, stamps):
 
     # Carry forward each developing RTH profile state through the full
     # timestamp array. Values before the first RTH tick are placeholders.
-    full_poc = np.empty(len(prices), dtype=np.int32)
-    full_vah = np.empty(len(prices), dtype=np.int32)
-    full_val = np.empty(len(prices), dtype=np.int32)
+    full_poc = np.full(len(prices), rth_poc[0], dtype=np.int32)
+    full_vah = np.full(len(prices), rth_vah[0], dtype=np.int32)
+    full_val = np.full(len(prices), rth_val[0], dtype=np.int32)
 
-    first_poc = rth_poc[0]
-    first_vah = rth_vah[0]
-    first_val = rth_val[0]
-
-    full_poc[:] = first_poc
-    full_vah[:] = first_vah
-    full_val[:] = first_val
-
-    full_poc[rth_indices] = rth_poc
-    full_vah[rth_indices] = rth_vah
-    full_val[rth_indices] = rth_val
-
-    # For any records after an RTH tick, carry the most recent RTH profile.
     rth_lookup = np.full(len(prices), -1, dtype=np.int64)
     rth_lookup[rth_indices] = np.arange(len(rth_indices), dtype=np.int64)
-    last = -1
-    for i in range(len(prices)):
-        if rth_lookup[i] >= 0:
-            last = rth_lookup[i]
-        elif last >= 0:
-            full_poc[i] = rth_poc[last]
-            full_vah[i] = rth_vah[last]
-            full_val[i] = rth_val[last]
+    carried = np.maximum.accumulate(rth_lookup)
+    valid = carried >= 0
+    full_poc[valid] = rth_poc[carried[valid]]
+    full_vah[valid] = rth_vah[carried[valid]]
+    full_val[valid] = rth_val[carried[valid]]
 
     return (
         np.ascontiguousarray(full_poc),
@@ -743,13 +744,7 @@ def main():
 
         stamps = np.ascontiguousarray(data["ts_100ns"], dtype=np.int64)
         sizes = np.ascontiguousarray(data["volume"], dtype=np.int64)
-        day_ids = np.ascontiguousarray(
-            np.fromiter(
-                (eastern_day_id(stamp) for stamp in stamps),
-                dtype=np.int64,
-                count=len(stamps),
-            )
-        )
+        day_ids, rth_mask = _eastern_stamp_fields(stamps)
 
         date = datetime.fromisoformat(day).date()
         entry_start = timestamp_100ns(
@@ -768,7 +763,7 @@ def main():
         build_started = time.perf_counter()
         try:
             poc, vah, val_area = rth_profile_for_session(
-                prices, sizes, stamps
+                prices, sizes, stamps, rth_mask=rth_mask
             )
         except ValueError as error:
             raise SystemExit(f"{day}: {error}") from error

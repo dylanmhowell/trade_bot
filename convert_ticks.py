@@ -10,6 +10,7 @@ and the price histogram window is sized automatically (no more BASE/SIZE skips).
 from __future__ import annotations
 
 import argparse
+from array import array
 import json
 from collections import defaultdict
 from datetime import datetime
@@ -102,10 +103,23 @@ def main():
     champ = champion_params(args.instrument)
     tz = ZONES[args.tz]
 
-    # day -> (stamps, last, volume[, bid, ask])
-    by_day = defaultdict(lambda: ([], [], [], [], []) if args.keep_bbo else ([], [], []))
+    # day -> compact C-typed arrays (stamps int64, last int32, volume int64[, bid int32, ask int32])
+    # Using array.array cuts RAM by ~4-7x compared to boxed Python lists on multi-million tick exports.
+    def _new_bucket():
+        if args.keep_bbo:
+            return (array("q"), array("i"), array("q"), array("i"), array("i"))
+        return (array("q"), array("i"), array("q"))
+
+    by_day = defaultdict(_new_bucket)
+    # Cache (yyyymmdd, hhmmss) -> (base_100ns, eastern_day_iso) so strptime/ZoneInfo run once per second.
+    sec_cache: dict[tuple[str, str], tuple[int, str]] = {}
     skipped = 0
     sources = []
+
+    last_idx = args.last_field - 1
+    vol_idx = args.vol_field - 1
+    min_parts = max(args.last_field, args.vol_field)
+    keep_bbo = args.keep_bbo
 
     for src in args.src:
         if not src.exists():
@@ -117,25 +131,61 @@ def main():
                 line = line.strip()
                 if not line or line[0].isalpha():
                     continue
-                rec = parse_line(
-                    line, tz, args.last_field, args.vol_field,
-                    keep_bbo=args.keep_bbo,
-                )
-                if rec is None:
+                parts = line.split(";")
+                if len(parts) < min_parts:
                     skipped += 1
                     continue
-                if args.keep_bbo:
-                    dt, px, sz, bid, ask = rec
+                head = parts[0].split()
+                if len(head) != 3:
+                    skipped += 1
+                    continue
+                d_str, t_str, frac = head
+                sec_key = (d_str, t_str)
+                cached = sec_cache.get(sec_key)
+                if cached is None:
+                    try:
+                        dt = datetime(
+                            int(d_str[0:4]),
+                            int(d_str[4:6]),
+                            int(d_str[6:8]),
+                            int(t_str[0:2]),
+                            int(t_str[2:4]),
+                            int(t_str[4:6]),
+                            tzinfo=tz,
+                        )
+                    except (ValueError, IndexError):
+                        skipped += 1
+                        continue
+                    base_100ns = to_100ns(dt)
+                    et_day = dt.astimezone(EASTERN).date().isoformat()
+                    cached = (base_100ns, et_day)
+                    sec_cache[sec_key] = cached
                 else:
-                    dt, px, sz = rec
-                    bid = ask = None
-                et = dt.astimezone(EASTERN)
-                key = et.date().isoformat()
-                bucket = by_day[key]
-                bucket[0].append(to_100ns(dt))
+                    base_100ns, et_day = cached
+
+                flen = len(frac)
+                micro = int(frac) // 10 if flen == 7 else (int(frac) if flen == 6 else 0)
+                try:
+                    px = float(parts[last_idx])
+                    sz = int(float(parts[vol_idx]))
+                except (ValueError, IndexError):
+                    skipped += 1
+                    continue
+                if sz <= 0 or px <= 0:
+                    skipped += 1
+                    continue
+                if keep_bbo:
+                    try:
+                        bid = float(parts[1])
+                        ask = float(parts[3])
+                    except (ValueError, IndexError):
+                        skipped += 1
+                        continue
+                bucket = by_day[et_day]
+                bucket[0].append(base_100ns + micro * 10)
                 bucket[1].append(int(round(px / TICK_SIZE)))
                 bucket[2].append(sz)
-                if args.keep_bbo:
+                if keep_bbo:
                     bucket[3].append(int(round(bid / TICK_SIZE)))
                     bucket[4].append(int(round(ask / TICK_SIZE)))
 
@@ -146,8 +196,8 @@ def main():
     out = args.out or default_out_dir(args.instrument, days)
     out.mkdir(parents=True, exist_ok=True)
 
-    global_lo = min(int(np.min(by_day[d][1])) for d in days)
-    global_hi = max(int(np.max(by_day[d][1])) for d in days)
+    global_lo = min(int(np.frombuffer(by_day[d][1], dtype=np.int32).min()) for d in days)
+    global_hi = max(int(np.frombuffer(by_day[d][1], dtype=np.int32).max()) for d in days)
     base, size = price_window(global_lo, global_hi, pad_ticks=args.pad_ticks)
 
     manifest = {
