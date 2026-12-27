@@ -26,7 +26,9 @@ from config import settings
 from cvd import CvdTracker
 from instruments import champion_params, lots_for_dollar_scale, price_window
 from live_log import LiveDiagLog
+from shadow_strategies import ShadowService, latest_live_day
 from strategy_modes import (
+    STRATEGY_MODE_ORDER,
     DevelopingTpoProfile,
     DevelopingVwapTracker,
     RollingFiveMinAtrTracker,
@@ -3673,6 +3675,7 @@ class ConnectionManager:
         self.test_mode = True
         self.mode = "test"
         self.replay_task: Optional[asyncio.Task] = None
+        self.shadow_replay: Optional[dict] = None
         self.contract_id: Optional[str] = None
         self.market_hub: Optional[TopstepMarketHub] = None
         self.value_area = DevelopingValueArea()
@@ -3822,6 +3825,7 @@ class ConnectionManager:
                 self.diag.info("mode", mode=mode, strategy_mode=STRATEGY_MODE)
 
             self.engine = KTwoLot60Engine(diag=self.diag, strategy_mode=STRATEGY_MODE)
+            self.shadow_replay = None
             self.running = True
             self.mode = mode
             self.test_mode = mode != "live"
@@ -4884,6 +4888,15 @@ class ConnectionManager:
         ui_interval = 0.05  # ~20 chart updates/sec max
         NS_PER_SEC = 10_000_000
 
+        shadow_replay = {
+            "id": uuid.uuid4().hex,
+            "path": str(Path(path).resolve()),
+            "date": session_date,
+            "instrument": INSTRUMENT,
+            "index": 0,
+        }
+        self.shadow_replay = shadow_replay
+
         for i in range(count):
             if not self.running:
                 break
@@ -4903,6 +4916,7 @@ class ConnectionManager:
             raw_sz = int(sizes[i]) if i < len(sizes) else 1
             vol = 1 if raw_sz <= 0 or raw_sz > 500 else raw_sz
             actions = self.engine.on_tick(price, ts, is_rth, volume=vol)
+            shadow_replay["index"] = i + 1
 
             for action in actions:
                 await self.broadcast({"type": "action", "data": action})
@@ -6222,10 +6236,14 @@ manager = ConnectionManager()
 # FastAPI App
 # ============================================================================
 
+shadow_service = ShadowService()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     manager.start_bg_tick_collector()
     yield
+    await asyncio.to_thread(shadow_service.stop)
     await manager.stop_bg_tick_collector()
     await manager.stop_async(resume_bg=False)
     if manager.topstep:
@@ -6452,6 +6470,76 @@ async def set_strategy_mode_api(payload: StrategyModeRequest):
         return {"success": True, **info}
     except (KeyError, ValueError) as e:
         return {"success": False, "error": str(e)}
+
+
+@app.get("/api/strategy/shadow")
+def get_shadow_strategies(view: Optional[str] = None):
+    """Simulated daily results for the strategies that are not selected."""
+    active = STRATEGY_MODE
+    others = [mode for mode in STRATEGY_MODE_ORDER if mode != active]
+    control = {
+        "cvd_slope": CVD_SLOPE_FILTER,
+        "cvd_div": CVD_DIV_FILTER,
+        "cvd_slope_secs": CVD_SLOPE_SECS,
+        "cvd_div_secs": CVD_DIV_SECS,
+    }
+    replay = manager.shadow_replay
+    try:
+        if (
+            view != "live"
+            and manager.mode == "replay"
+            and replay is not None
+            and replay["instrument"] == INSTRUMENT
+        ):
+            config = {
+                "source": "replay",
+                "instrument": replay["instrument"],
+                "date": replay["date"],
+                "path": replay["path"],
+                "run_id": replay["id"],
+            }
+            control["limit"] = replay["index"]
+        else:
+            instrument = INSTRUMENT
+            day = latest_live_day(instrument, datetime.now(EASTERN))
+            config = {
+                "source": "live",
+                "instrument": instrument,
+                "date": day,
+                "path": str(day_path(instrument, day).resolve()),
+            }
+        snap = shadow_service.get(config, control, modes=others)
+    except Exception as exc:
+        logger.exception("Could not load shadow strategy results")
+        return {
+            "success": False,
+            "state": "error",
+            "error": str(exc),
+            "active_strategy": active,
+            "strategies": [],
+        }
+
+    results = snap.get("results") or {}
+    return {
+        "success": True,
+        "active_strategy": active,
+        "source": config["source"],
+        "date": config["date"],
+        "instrument": config["instrument"],
+        "state": snap.get("state", "loading"),
+        "error": snap.get("error"),
+        "first_tick": snap.get("first_tick"),
+        "last_tick": snap.get("last_tick"),
+        "partial_day": bool(snap.get("partial_day")),
+        "strategies": [
+            results.get(mode) or {
+                "strategy_mode": mode,
+                "label": get_strategy_mode(mode)["label"],
+                "daily_pnl": None,
+            }
+            for mode in others
+        ],
+    }
 
 
 @app.get("/api/tick-collector")

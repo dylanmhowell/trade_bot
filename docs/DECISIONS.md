@@ -99,6 +99,10 @@ Previously `max(1, round(base_qty * 0.5))` rounded 3 base lots up to +2 add lots
 **Live seed binds `session_date`; None→today must not wipe VWAP/TPO.**
 `_seed_live_value_area` already rebuilt RTH VWAP + 30m TPO from stored ticks / Topstep bars, but left `engine.session_date` unset. The first live `on_tick` treated `None → today` as a day roll and called `vwap.reset()` / `tpo.reset()`, so Combine/XFA showed a few-point ±1.5σ band after every restart despite a successful seed log. After seeding, bind `engine.session_date` to the Eastern day, and only clear session-scoped state when rolling from a prior non-None date.
 
+| 22 | 2026-12-27 |
+**Show the other two strategies' daily simulated results in a bottom shadow bar.**
+Separate background processes simulate the inactive strategies from recorded ticks at each strategy's default risk, following the current replay position when replaying. This lets the user compare strategies without sending orders or changing live trading state. Completed live days are cached separately from live ATR history.
+
 ---
 
 ## Proposed, awaiting review
