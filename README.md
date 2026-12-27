@@ -114,6 +114,28 @@ python day_features.py --sessions output/datasets/tick_2026-06-15_to_2026-09-10
 python day_features.py --parquet data/raw/NQ.parquet --out output/day_features_nq.csv
 ```
 
+### Research charts and data tools
+
+With the Vite development server running, open **http://localhost:3000/trade-days.html** to review the best and worst MNQ trading days, or **http://localhost:3000/tick-vs-1s.html** to see the historical July 31, 2026 comparison between tick and one-second data.
+
+Regenerate the trading-day chart from the current datasets:
+
+```bash
+python run_mnq_tick_all_staleva.py
+python export_extreme_trade_days.py
+```
+
+Pass `--sessions <directories>` to the first command to choose specific MNQ datasets.
+
+Compare tick data with one-second bars:
+
+```bash
+python downsample_sessions_to_1s_ohlc.py --sessions output/datasets/tick_2026-06-15_to_2026-09-10
+python compare_tick_vs_1s_ohlc.py --ticks output/datasets/tick_2026-06-15_to_2026-09-10
+```
+
+`downsample_sessions_to_1s.py` creates close-only one-second data, and `convert_databento_ohlcv.py` converts Databento OHLCV-1s files (requires `pip install databento`). `analyze_red_days_atr.py` and `diag_2025_vs_2026.py` analyze losing days, volatility, and differences between datasets. Run any of these scripts with `--help` for input and output options.
+
 ## Repo layout
 
 | Path | Role |

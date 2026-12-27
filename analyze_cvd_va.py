@@ -42,6 +42,14 @@ UTC = ZoneInfo("UTC")
 CT = ZoneInfo("America/Chicago")
 TICK_SIZE = 0.25
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+ZONES = {
+    "utc": UTC,
+    "ct": CT,
+    "et": EASTERN,
+}
+# Match convert_sessions.py RTH window (seconds from midnight Eastern).
+RTH_START_SEC = 9 * 3600 + 30 * 60
+RTH_END_SEC = 16 * 3600
 
 # Lookbacks to score at each entry (secs). 5 min called out as historically useful.
 SLOPE_WINDOWS = (60, 300, 900, 1800)       # 1m, 5m, 15m, 30m
@@ -120,7 +128,8 @@ def load_raw_days(
     *,
     start: date | None,
     end: date | None,
-    tz=CT,
+    tz=UTC,
+    rth_only: bool = True,
 ) -> dict[str, dict]:
     by_day: dict[str, dict] = defaultdict(
         lambda: {"ts": [], "last": [], "bid": [], "ask": [], "vol": []}
@@ -128,7 +137,7 @@ def load_raw_days(
     n = 0
     skipped = 0
     for src in sources:
-        print(f"reading {src} ...", flush=True)
+        print(f"reading {src} (tz={tz.key}, rth_only={rth_only}) ...", flush=True)
         with src.open(encoding="utf-8", errors="ignore") as f:
             for line in f:
                 line = line.strip()
@@ -145,6 +154,10 @@ def load_raw_days(
                     continue
                 if end and key > end:
                     continue
+                if rth_only:
+                    sec = et.hour * 3600 + et.minute * 60 + et.second
+                    if not (RTH_START_SEC <= sec < RTH_END_SEC):
+                        continue
                 bucket = by_day[key.isoformat()]
                 bucket["ts"].append(to_100ns(dt))
                 bucket["last"].append(int(round(last / TICK_SIZE)))
@@ -335,6 +348,14 @@ def main():
     ap.add_argument("--instrument", choices=("mnq", "mes"), default="mes")
     ap.add_argument("--start", type=str, default=None)
     ap.add_argument("--end", type=str, default=None)
+    ap.add_argument(
+        "--tz", choices=tuple(ZONES), default="utc",
+        help="timestamp zone of the NT export (Jun-Sep MNQ was ingested as utc)",
+    )
+    ap.add_argument(
+        "--all-hours", action="store_true",
+        help="keep non-RTH ticks (default: RTH only, matching tick datasets)",
+    )
     ap.add_argument("--out", type=Path, default=Path("output/cvd_va_study"))
     args = ap.parse_args()
 
@@ -344,7 +365,13 @@ def main():
     if missing:
         raise SystemExit(f"missing sources: {missing}")
 
-    days = load_raw_days(args.src, start=start, end=end)
+    days = load_raw_days(
+        args.src,
+        start=start,
+        end=end,
+        tz=ZONES[args.tz],
+        rth_only=not args.all_hours,
+    )
     if not days:
         raise SystemExit("no days in range")
 
@@ -492,6 +519,8 @@ def main():
         "sources": [str(p) for p in args.src],
         "start": args.start,
         "end": args.end,
+        "tz": args.tz,
+        "rth_only": not args.all_hours,
         "n_trades": len(trade_rows),
         "slope_windows_secs": list(SLOPE_WINDOWS),
         "swing_windows_secs": list(SWING_WINDOWS),

@@ -1,5 +1,9 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { resolve, dirname } from 'path';
+import { fileURLToPath } from 'url';
+
+const rootDir = dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
   plugins: [react()],
@@ -12,5 +16,14 @@ export default defineConfig({
         ws: true
       }
     }
-  }
+  },
+  build: {
+    rollupOptions: {
+      input: {
+        main: resolve(rootDir, 'index.html'),
+        tickVs1s: resolve(rootDir, 'tick-vs-1s.html'),
+        tradeDays: resolve(rootDir, 'trade-days.html'),
+      },
+    },
+  },
 });

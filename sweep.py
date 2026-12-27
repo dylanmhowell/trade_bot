@@ -1009,100 +1009,101 @@ def simulate(timestamps, prices, poc, vah, val_area, day_ids,
 
                     if abs(cpoc - trig) >= min_poc_dist:
                         # Impulse / trend filter (session VWAP ± σ bands).
-                        if entry_ok[i] == 0:
-                            continue
-                        # Resolve TP1: static ticks, or ATR multiple when warm.
+                        # Blocked entries still update crossing state below.
+                        blocked = entry_ok[i] == 0
                         eff_tp1 = tp1_ticks
-                        if atr_mult > 0.0:
+                        if not blocked and atr_mult > 0.0:
                             a = int(atr_ticks[i])
                             if a <= 0:
-                                # ATR not warm yet — skip this cross; stay armed.
-                                continue
-                            raw = int(round(a * atr_mult))
-                            if raw < tp1_min_ticks:
-                                raw = tp1_min_ticks
-                            if raw > tp1_max_ticks:
-                                raw = tp1_max_ticks
-                            eff_tp1 = raw
-
-                        entered = 1
-                        position = -1 if is_short else 1
-                        entry = cand
-                        entry_time = stamp
-                        bpoc, bvah, bval = cpoc, cvah, cval
-                        stop = entry - position * stop_ticks
-
-                        legs = 0
-                        leg_open[:] = 0
-                        leg_xt[:] = -1
-                        leg_xp[:] = -1
-                        leg_xr[:] = -1
-                        leg_kind[:] = -1
-                        leg_target[:] = 0
-                        leg_stop[:] = 0
-                        tp1_hit, best_price, be_poc_armed = 0, 0, 0
-
-                        ptarget = entry
-                        n_tp1 = tp1_lots if tp1_lots > 0 else 1
-                        if n_tp1 > lots:
-                            n_tp1 = lots
-                        for k in range(lots):
-                            rp, kind = 0, -1
-                            if k < n_tp1 and eff_tp1 > 0:
-                                # One or more lots share the same TP1 price.
-                                rp = entry + position * eff_tp1
-                                kind = RUNG_TP1
-                            elif k == n_tp1 and tp2_at_poc == 1:
-                                rp, kind = cpoc, RUNG_POC
-                            elif k == n_tp1 and tp2_ticks > 0:
-                                rp = entry + position * (eff_tp1 + tp2_ticks)
-                                kind = RUNG_FIXED
-                            elif k == n_tp1 and use_poc_rung:
-                                rp, kind = cpoc, RUNG_POC
-                            elif use_opp_rung and (
-                                    k >= n_tp1
-                                    or (k >= 1 and use_poc_rung)):
-                                rp = cval if position == -1 else cvah
-                                if opp_pull_ticks != 0:
-                                    # +pull toward entry; -push beyond VA edge.
-                                    rp = rp - position * opp_pull_ticks
-                                kind = RUNG_OPP
-                            elif runner_ticks > 0:
-                                rp = entry + position * runner_ticks
-                                kind = RUNG_FIXED
+                                # ATR not warm yet — skip this cross.
+                                blocked = True
                             else:
-                                break
+                                raw = int(round(a * atr_mult))
+                                if raw < tp1_min_ticks:
+                                    raw = tp1_min_ticks
+                                if raw > tp1_max_ticks:
+                                    raw = tp1_max_ticks
+                                eff_tp1 = raw
 
-                            gap = (rp - ptarget) * position
-                            # Allow multiple lots at the exact same TP1.
-                            same_tp1 = (
-                                kind == RUNG_TP1 and gap == 0 and legs > 0
-                                and leg_kind[legs - 1] == RUNG_TP1
-                            )
-                            if gap < MIN_RUNG_GAP_TICKS and not same_tp1:
-                                if runner_ticks > 0 and kind == RUNG_OPP:
+                        if not blocked:
+                            entered = 1
+                            position = -1 if is_short else 1
+                            entry = cand
+                            entry_time = stamp
+                            bpoc, bvah, bval = cpoc, cvah, cval
+                            stop = entry - position * stop_ticks
+
+                            legs = 0
+                            leg_open[:] = 0
+                            leg_xt[:] = -1
+                            leg_xp[:] = -1
+                            leg_xr[:] = -1
+                            leg_kind[:] = -1
+                            leg_target[:] = 0
+                            leg_stop[:] = 0
+                            tp1_hit, best_price, be_poc_armed = 0, 0, 0
+
+                            ptarget = entry
+                            n_tp1 = tp1_lots if tp1_lots > 0 else 1
+                            if n_tp1 > lots:
+                                n_tp1 = lots
+                            for k in range(lots):
+                                rp, kind = 0, -1
+                                if k < n_tp1 and eff_tp1 > 0:
+                                    # One or more lots share the same TP1 price.
+                                    rp = entry + position * eff_tp1
+                                    kind = RUNG_TP1
+                                elif k == n_tp1 and tp2_at_poc == 1:
+                                    rp, kind = cpoc, RUNG_POC
+                                elif k == n_tp1 and tp2_ticks > 0:
+                                    rp = entry + position * (eff_tp1 + tp2_ticks)
+                                    kind = RUNG_FIXED
+                                elif k == n_tp1 and use_poc_rung:
+                                    rp, kind = cpoc, RUNG_POC
+                                elif use_opp_rung and (
+                                        k >= n_tp1
+                                        or (k >= 1 and use_poc_rung)):
+                                    rp = cval if position == -1 else cvah
+                                    if opp_pull_ticks != 0:
+                                        # +pull toward entry; -push beyond VA edge.
+                                        rp = rp - position * opp_pull_ticks
+                                    kind = RUNG_OPP
+                                elif runner_ticks > 0:
                                     rp = entry + position * runner_ticks
                                     kind = RUNG_FIXED
-                                    gap = (rp - ptarget) * position
-                                if gap < MIN_RUNG_GAP_TICKS:
-                                    continue
+                                else:
+                                    break
 
-                            leg_target[k] = rp
-                            leg_kind[k] = kind
-                            leg_open[k] = 1
-                            leg_stop[k] = stop
-                            legs += 1
-                            ptarget = rp
+                                gap = (rp - ptarget) * position
+                                # Allow multiple lots at the exact same TP1.
+                                same_tp1 = (
+                                    kind == RUNG_TP1 and gap == 0 and legs > 0
+                                    and leg_kind[legs - 1] == RUNG_TP1
+                                )
+                                if gap < MIN_RUNG_GAP_TICKS and not same_tp1:
+                                    if runner_ticks > 0 and kind == RUNG_OPP:
+                                        rp = entry + position * runner_ticks
+                                        kind = RUNG_FIXED
+                                        gap = (rp - ptarget) * position
+                                    if gap < MIN_RUNG_GAP_TICKS:
+                                        continue
 
-                        if legs == 0:
-                            position = 0
-                            entered = 0
-                        else:
-                            gross = 0
-                            commission = legs * commission_cents
-                            cash -= commission
-                            nday += 1
-                            cooldown = stamp + COOLDOWN_100NS
+                                leg_target[k] = rp
+                                leg_kind[k] = kind
+                                leg_open[k] = 1
+                                leg_stop[k] = stop
+                                legs += 1
+                                ptarget = rp
+
+                            if legs == 0:
+                                position = 0
+                                entered = 0
+                            else:
+                                gross = 0
+                                commission = legs * commission_cents
+                                cash -= commission
+                                nday += 1
+                                cooldown = stamp + COOLDOWN_100NS
 
         # ---- crossing-state update ----
         if i > 0 and entered == 0:
@@ -1129,6 +1130,15 @@ def simulate(timestamps, prices, poc, vah, val_area, day_ids,
 
         if entered == 1:
             s_arm, l_arm = 0, 0
+
+        # Stale outside-VA: if we leave through VAL/VAH without filling,
+        # drop the arm. A reclaim→retest must not fire; re-arm only via a
+        # fresh POC cross (which arms the opposite side).
+        if position == 0 and entered == 0:
+            if l_arm == 1 and price <= val_area[i]:
+                l_arm = 0
+            if s_arm == 1 and price >= vah[i]:
+                s_arm = 0
 
         prev = price
         ws = -1
