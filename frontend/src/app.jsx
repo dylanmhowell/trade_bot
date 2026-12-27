@@ -11,6 +11,7 @@ import {
   ReferenceLine,
 } from 'recharts';
 import { playTradeAction, playSessionLost } from './sounds.js';
+import ShadowStrategies from './ShadowStrategies.jsx';
 
 const WS_URL = `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/ws`;
 const ET = 'America/New_York';
@@ -1699,6 +1700,13 @@ function App() {
           </div>
         )}
       </section>
+      <ShadowStrategies
+        activeStrategy={strategyMode || activeStrategyMode}
+        mode={mode}
+        instrument={instrumentInfo?.instrument || instrument}
+        running={running}
+        ready={Boolean(instrumentInfo)}
+      />
     </div>
   );
 }

@@ -94,6 +94,12 @@ See `.env.example` for the full list.
 
 Live diagnostics append to `output/live/YYYY-MM-DD.log`.
 
+### Shadow strategies
+
+The **Shadow** bar at the bottom of the dashboard shows the daily simulated P&L and trade count for the two strategies that are not currently selected. Each uses its default risk. The bar uses recorded live ticks for the current or latest regular session, and follows replay progress during a replay. **Details** lists the simulated trades.
+
+Shadow calculations run in separate background processes, place no orders, and do not modify live ATR history. Completed live-day results are cached in `output/live/shadow/`. If recording started after the open, the bar marks the day as **Partial data**.
+
 ## Important Topstep notes
 
 - Topstep allows **one concurrent session**. Logging into the Topstep chart can kick the bot (and the reverse). Prefer watching this UI while the bot runs.
