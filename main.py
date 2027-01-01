@@ -2354,14 +2354,14 @@ class KTwoLot60Engine:
             if not leg.open:
                 continue
 
-            # Check stop first
+            # Check stop first (gap-through aware, matching sweep.py / backtest_va.py)
             stop_hit = False
             if pos.direction == 1 and price <= leg.stop:
                 stop_hit = True
-                fill = leg.stop - STOP_SLIP_TICKS
+                fill = min(leg.stop, price) - STOP_SLIP_TICKS
             elif pos.direction == -1 and price >= leg.stop:
                 stop_hit = True
-                fill = leg.stop + STOP_SLIP_TICKS
+                fill = max(leg.stop, price) + STOP_SLIP_TICKS
 
             if stop_hit:
                 qty = max(1, int(leg.qty))
@@ -5583,6 +5583,7 @@ class ConnectionManager:
         self.tick_store = LiveTickStore(INSTRUMENT)
         await self._broadcast_bg_collector_status()
 
+        _log_order_routing_mode("live_start")
         await self.broadcast({
             "type": "status",
             "message": (
@@ -6239,8 +6240,25 @@ manager = ConnectionManager()
 shadow_service = ShadowService()
 
 
+def _log_order_routing_mode(context: str = "startup") -> None:
+    """Emit an unmistakable startup/live log line for broker order routing."""
+    if TOPSTEP_ENABLE_ORDERS:
+        logger.warning(
+            "[%s] LIVE ORDERS ENABLED (TOPSTEP_ENABLE_ORDERS=true) — "
+            "strategy actions will place real broker orders",
+            context,
+        )
+    else:
+        logger.info(
+            "[%s] Paper/dry-run mode (TOPSTEP_ENABLE_ORDERS=false) — "
+            "broker orders disabled",
+            context,
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _log_order_routing_mode("startup")
     manager.start_bg_tick_collector()
     yield
     await asyncio.to_thread(shadow_service.stop)

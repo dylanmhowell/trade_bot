@@ -1,8 +1,11 @@
 """Offline SwingArm Grid v3.4 engine for MNQ 1s/tick research.
 
 Faithful to the live bot's signal clock (15s bars) and campaign geometry.
-Fill model is research-grade: limit parks/TPs fill on last-print (or 1s last)
-touch; seeds fill at the current last. No broker queue / API lag.
+Fill model is research-grade: resting limit parks/TPs fill on last-print
+(or 1s last) touch at their exact limit price (0 slippage); market-style fills
+(seed entries, stops, server stops, daily kill / hard cap, and session/EOF
+flattens) apply ``slip_ticks`` (default ``STOP_SLIP_TICKS = 1``) adverse
+slippage. No broker queue / API lag.
 
 Profiles:
   live_dash  — dials from the running dashboard screenshot
@@ -35,6 +38,7 @@ ATR_LEN = 10
 TICK_SIZE = 0.25
 POINT_VALUE = 2.0  # MNQ $/pt
 COMMISSION_PER_SIDE = 0.50
+STOP_SLIP_TICKS = 1  # Adverse slippage on market/stop/flatten fills (matches sweep.py)
 
 NO_NEW_ENTRY_CT = dtime(14, 50)
 FLATTEN_CT = dtime(15, 5)
@@ -57,7 +61,11 @@ _NO_TRADE_LUT = np.array(
 )
 _EPOCH_ORDINAL = 719163  # date(1970, 1, 1).toordinal()
 _NS_PER_DAY = 86_400_000_000_000
-_SEVEN_HOURS_NS = 7 * 3600 * 1_000_000_000
+# Day rolls at 17:00 CT (REOPEN_CT); inputs are already CT-aware, so +7h is a
+# fixed session-roll offset, not a timezone conversion.
+_SESSION_ROLL_HOURS = 7
+SESSION_ROLL_OFFSET = timedelta(hours=_SESSION_ROLL_HOURS)
+_SEVEN_HOURS_NS = _SESSION_ROLL_HOURS * 3600 * 1_000_000_000
 _NO_NEW_ENTRY_MIN = 14 * 60 + 50
 _FLATTEN_MIN = 15 * 60 + 5
 _REOPEN_MIN = 17 * 60
@@ -130,6 +138,7 @@ class SwingArmParams:
     pivot_right: int = 5
     pivot_cd: int = 2
     shorts_enabled: bool = True
+    slip_ticks: int = STOP_SLIP_TICKS
 
 
 PROFILES: Dict[str, SwingArmParams] = {
@@ -176,12 +185,20 @@ def minute_in_window(m: int, s: int, e: int) -> bool:
     return (s <= m < e) if s < e else (m >= s or m < e)
 
 
-def session_id_ct(dt: datetime) -> date:
-    return (dt + timedelta(hours=7)).date()
+def session_day_id(dt: datetime) -> date:
+    # Day rolls at 17:00 CT (REOPEN_CT); inputs are already CT-aware, so +7h
+    # is a fixed offset, not a timezone conversion.
+    return (dt + SESSION_ROLL_OFFSET).date()
 
 
-def week_id_ct(dt: datetime) -> Tuple[int, int]:
-    return tuple((dt + timedelta(hours=7)).date().isocalendar())[:2]
+def week_id(dt: datetime) -> Tuple[int, int]:
+    # Week rolls with the 17:00 CT (REOPEN_CT) trading day boundary.
+    return tuple((dt + SESSION_ROLL_OFFSET).date().isocalendar())[:2]
+
+
+# Backwards-compatible aliases
+session_id_ct = session_day_id
+week_id_ct = week_id
 
 
 def window_open_ct(dt: datetime) -> bool:
@@ -330,7 +347,8 @@ def _ct_tick_arrays(
         local_sec = sec + off_s
         minute = ((local_sec % 86_400) // 60).astype(np.int32)
         wd = (((local_sec // 86_400) + 3) % 7).astype(np.int8)
-        sess_day = (local_sec + 7 * 3600) // 86_400
+        # Day rolls at 17:00 CT (REOPEN_CT); local_sec is already CT-shifted.
+        sess_day = (local_sec + _SESSION_ROLL_HOURS * 3600) // 86_400
         # Map the 1-2 unique session days to YYYYMMDD ints without allocating DatetimeIndex.
         d_min = int(np.min(sess_day))
         d_max = int(np.max(sess_day))
@@ -353,7 +371,7 @@ def _ct_tick_arrays(
         idx = pd.to_datetime(stamps // 10, unit="us", utc=True).tz_convert(CT)
         minute = (idx.hour * 60 + idx.minute).to_numpy(dtype=np.int32)
         wd = idx.day_of_week.to_numpy(dtype=np.int8)
-        shifted = idx + pd.Timedelta(hours=7)
+        shifted = idx + pd.Timedelta(hours=_SESSION_ROLL_HOURS)
         sid_key = (
             shifted.year.to_numpy(dtype=np.int32) * 10_000
             + shifted.month.to_numpy(dtype=np.int32) * 100
@@ -398,7 +416,7 @@ def _ct_bar_sid_wid(bar_t_ends: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         empty = np.empty(0, dtype=np.int32)
         return empty, empty
     idx = pd.to_datetime((bar_t_ends - 1) // 10, unit="us", utc=True).tz_convert(CT)
-    shifted = idx + pd.Timedelta(hours=7)
+    shifted = idx + pd.Timedelta(hours=_SESSION_ROLL_HOURS)
     sid_key = (
         shifted.year.to_numpy(dtype=np.int32) * 10_000
         + shifted.month.to_numpy(dtype=np.int32) * 100
@@ -458,6 +476,7 @@ if _HAS_NUMBA:
         pivot_right,
         pivot_cd,
         shorts_enabled,
+        slip_ticks,
         seed_cd_100ns,
         park_cd_100ns,
         # Mutable indicator state arrays
@@ -583,6 +602,7 @@ if _HAS_NUMBA:
         last_flat_sec = -1
         bias_need = bias_slow + bias_slope + 1
         piv_need = pivot_left + pivot_right + 1
+        slip_pts = slip_ticks * TICK_SIZE
 
         for idx_pass in range(2):
             # idx_pass == 0: main tick loop with interleaved bar closes
@@ -906,10 +926,11 @@ if _HAS_NUMBA:
                             flatten_kind = 4
 
                 if flatten_reason != -1:
-                    # Close all lots in FIFO order
+                    # Close all lots in FIFO order (market/stop fill: apply adverse slippage)
                     rem_lots = n_lots
                     for k in range(n_lots):
-                        pnl = (price - lot_entry[k]) * lot_dir[k] * POINT_VALUE
+                        fill_price = _rt_nb(price - lot_dir[k] * slip_pts)
+                        pnl = (fill_price - lot_entry[k]) * lot_dir[k] * POINT_VALUE
                         comm = COMMISSION_PER_SIDE
                         net = pnl - comm
                         realized += net
@@ -936,7 +957,7 @@ if _HAS_NUMBA:
                         f_ts[n_fills] = ts
                         f_kind[n_fills] = flatten_kind
                         f_side[n_fills] = -1 if lot_dir[k] > 0 else 1
-                        f_price[n_fills] = price
+                        f_price[n_fills] = fill_price
                         f_lots_after[n_fills] = rem_lots
                         f_camp_id[n_fills] = campaign_id_seq
                         f_pnl[n_fills] = pnl
@@ -996,7 +1017,7 @@ if _HAS_NUMBA:
                         halted = 1
                     continue
 
-                # Take-profits (touch)
+                # Take-profits (resting limit touch — unslipped)
                 if n_lots > 0:
                     w_idx = 0
                     cur_count = n_lots
@@ -1115,7 +1136,7 @@ if _HAS_NUMBA:
                         if direction * (price - px) > TICK_SIZE:
                             park_price = px
 
-                # Park fill
+                # Park fill (resting limit touch — unslipped)
                 if (
                     n_lots > 0
                     and not np.isnan(park_price)
@@ -1240,7 +1261,7 @@ if _HAS_NUMBA:
                 if ts - last_seed_ts < seed_cd_100ns:
                     continue
 
-                # _seed(price, ts, want)
+                # _seed(price, ts, want) — market entry applies adverse slippage
                 last_seed_ts = ts
                 campaign_id_seq += 1
                 direction = want
@@ -1250,7 +1271,7 @@ if _HAS_NUMBA:
                 camp_comm = 0.0
                 camp_tp = 0
                 camp_park = 0
-                entry = _rt_nb(price)
+                entry = _rt_nb(price + want * slip_pts)
                 tp = _rt_nb(entry + want * tp_pts)
                 lot_entry[0] = entry
                 lot_tp[0] = tp
@@ -1478,7 +1499,7 @@ class ExtremeTracker:
         self.events: List[str] = []
 
     def on_bar(self, dt: datetime, h: float, l: float) -> List[str]:
-        sid, wid = session_id_ct(dt), week_id_ct(dt)
+        sid, wid = session_day_id(dt), week_id(dt)
         fired: List[str] = []
         if self.sid != sid:
             self.sid, self.dh, self.dl = sid, h, l
@@ -1642,7 +1663,7 @@ class SwingArmEngine:
         self._realized_dd_today = 0.0
 
     def _roll_day_risk(self, dt: datetime) -> None:
-        self._roll_day_risk_ord(session_id_ct(dt).toordinal())
+        self._roll_day_risk_ord(session_day_id(dt).toordinal())
 
     def _update_bias(self) -> None:
         p = self.p
@@ -1815,8 +1836,10 @@ class SwingArmEngine:
             self.state.bars_since_low = self.state.bars_since_high = 0
 
     def _flatten(self, price: float, ts: int, reason: str) -> None:
+        slip_pts = self.p.slip_ticks * TICK_SIZE
         for lot in list(self.lots):
-            self._close_lot(lot, price, ts, "flatten" if reason.startswith("flatten") else reason, reason)
+            fill_price = rt(price - lot.direction * slip_pts)
+            self._close_lot(lot, fill_price, ts, "flatten" if reason.startswith("flatten") else reason, reason)
         self._end_campaign(ts, reason)
 
     def _seed(self, price: float, ts: int, direction: int) -> None:
@@ -1828,7 +1851,8 @@ class SwingArmEngine:
         self.camp_comm = 0.0
         self.camp_tp = 0
         self.camp_park = 0
-        entry = rt(price)
+        slip_pts = self.p.slip_ticks * TICK_SIZE
+        entry = rt(price + direction * slip_pts)
         tp = rt(entry + direction * self.p.tp_pts)
         self.lots = [Lot(entry=entry, tp=tp, direction=direction)]
         self.camp_max_lots = 1
@@ -1879,7 +1903,7 @@ class SwingArmEngine:
         self._on_tick_fast(
             ts,
             price,
-            session_id_ct(dt).toordinal(),
+            session_day_id(dt).toordinal(),
             window_open_ct(dt),
             entries_allowed_ct(dt),
             bool(_NO_TRADE_LUT[minute]),
@@ -1961,7 +1985,7 @@ class SwingArmEngine:
                 self._flatten(price, ts, "server_stop")
                 return
 
-        # Take-profits (touch)
+        # Take-profits (resting limit touch — unslipped)
         if lots:
             for lot in list(lots):
                 hit = price >= lot.tp if lot.direction > 0 else price <= lot.tp
@@ -1977,7 +2001,7 @@ class SwingArmEngine:
                 if new_px is not None:
                     self.park_price = new_px
 
-        # Park fill
+        # Park fill (resting limit touch — unslipped)
         if (
             self.lots
             and self.park_price is not None
@@ -2219,6 +2243,7 @@ class SwingArmEngine:
             int(piv.right),
             int(p.pivot_cd),
             1 if p.shorts_enabled else 0,
+            int(p.slip_ticks),
             int(self._seed_cooldown_100ns),
             int(self._park_cooldown_100ns),
             closes_buf,
@@ -2396,7 +2421,7 @@ class SwingArmEngine:
 
         idx = pd.to_datetime(stamps // 10, unit="us", utc=True).tz_convert(CT)
         sid_ords = (
-            (idx.tz_localize(None) + pd.Timedelta(hours=7))
+            (idx.tz_localize(None) + pd.Timedelta(hours=_SESSION_ROLL_HOURS))
             .to_numpy()
             .astype("datetime64[D]")
             .astype(np.int64)

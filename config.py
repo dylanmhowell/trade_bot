@@ -23,9 +23,9 @@ class Settings(BaseSettings):
     topstep_contract_live: bool = False
     topstep_rtc_url: str = "https://rtc.topstepx.com/hubs/market"
 
-    # When true, live-mode strategy actions place real broker orders
-    # (still only against whatever account Topstep returns — often simulated)
-    topstep_enable_orders: bool = True
+    # Default false (paper/dry-run). Set TOPSTEP_ENABLE_ORDERS=true to allow
+    # live-mode strategy actions to place real broker orders.
+    topstep_enable_orders: bool = False
 
     # Always collect live trade ticks whenever main.py is running and CME
     # futures are open, even when the trading strategy is stopped/paused.
