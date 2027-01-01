@@ -1517,6 +1517,9 @@ def main():
         day = s["date_eastern"]
         data = np.load(args.sessions / s["file"])
         prices = np.ascontiguousarray(data["last"], dtype=np.int32)
+        if prices.size == 0:
+            print(f"[{si}/{len(sel)}] {day}  skip (empty tick data)", flush=True)
+            continue
         lo_px, hi_px = int(prices.min()), int(prices.max())
         # Prefer manifest window; else fit this session with pad.
         base, size = hist_base, hist_size

@@ -490,10 +490,10 @@ def _parquet_rg_day_bounds(pf, rg_index: int) -> tuple[Optional[int], Optional[i
         return None, None
     mn = pd.Timestamp(stats.min)
     mx = pd.Timestamp(stats.max)
-    if mn.tzinfo is None:
-        mn = mn.tz_localize("UTC")
-    if mx.tzinfo is None:
-        mx = mx.tz_localize("UTC")
+    if mn.tzinfo is None or mx.tzinfo is None:
+        # Row-group stats carry no timezone metadata; skip pruning rather than
+        # assuming UTC (naive Eastern timestamps would shift day boundaries).
+        return None, None
     mn_et = mn.tz_convert(EASTERN)
     mx_et = mx.tz_convert(EASTERN)
     lo = int(mn_et.year * 10_000 + mn_et.month * 100 + mn_et.day)

@@ -739,6 +739,9 @@ def main():
         data = np.load(args.sessions / session["file"])
 
         prices = np.ascontiguousarray(data["last"], dtype=np.int32)
+        if prices.size == 0:
+            print(f"{day}: skip (empty tick data)", flush=True)
+            continue
         if int(prices.min()) < BASE or int(prices.max()) >= BASE + SIZE:
             raise SystemExit(f"{day}: price outside expected range")
 

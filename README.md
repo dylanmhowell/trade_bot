@@ -8,9 +8,9 @@ Live / replay / test harness for an MNQ value-area strategy, with a dark React d
 
 - Builds a developing **value area** (POC / VAH / VAL) from RTH ticks
 - Arms after a POC cross, then enters on a **VAH** (short) or **VAL** (long) cross
-- Switch **MNQ / MES** in the UI (dollar-matched champion geometry):
-  - **MNQ**: stop 60pt ($120), push +25pt, $0.50/tick
-  - **MES**: stop 24pt ($120), push +10pt, $1.25/tick
+- Switch **MNQ / MES** in the UI:
+  - **MNQ**: stop 60pt ($120/lot), push +25pt, $0.50/tick
+  - **MES**: stop 12pt ($60/lot), no push, $1.25/tick
   - **TP1**: `0.75 ×` mean of prior **5** sessions' **ATR(14) on 15m RTH** (instrument-native). Enter 5d ATR manually if history isn't available.
   - **BE@TP1**, **no Friday**, 2 lots
 - In **Live** mode, rests broker limit TPs + a stop on entry, syncs to Topstep positions, and can reclaim a stolen API session
@@ -23,7 +23,7 @@ All session rules and UI times are **US/Eastern**.
 | Entries | 10:15–15:00 |
 | Flatten | by 16:00 |
 
-POC distance filter: VA trigger must be ≥ **30 points** from POC.
+POC distance filter: VA trigger must be ≥ **30 points** from POC on MNQ (**6 points** on MES).
 
 ## Modes
 
@@ -78,7 +78,7 @@ Open **http://localhost:3000** (Vite proxies `/api` and `/ws` to the backend).
 3. Practice/sim accounts usually need:
    - `TOPSTEP_CONTRACT_LIVE=false`
 4. Optional: pin `TOPSTEP_ACCOUNT_ID` and/or `TOPSTEP_CONTRACT_ID`.
-5. `TOPSTEP_ENABLE_ORDERS=true` places broker orders when the strategy fires; set `false` to stream only.
+5. `TOPSTEP_ENABLE_ORDERS` defaults to `false` (stream/dry-run only); set `TOPSTEP_ENABLE_ORDERS=true` to place broker orders when the strategy fires.
 
 See `.env.example` for the full list.
 
